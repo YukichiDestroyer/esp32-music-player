@@ -1,5 +1,5 @@
 // ステップ145: ライセンスの表示(12-25 ユーザー「ライセンスの確認」→「ソースを公開する」→ GitHub)
-// 未検証
+// 動作確認済み(2026-12-26 実機)
 //   ・MP3・AAC のデコーダー(Helix、RPSL)と arduino-libhelix(GPL v3)を使うので、配るときは全体のソースを公開する。
 //       RPSL 2.1(e) の「ソースが手に入る場所」と Exhibit A の Object Code Notice を本体に出す。
 //   ・設定 > ライセンス(IP_LIC、INFO_LIC0〜。見るだけの行 LIC_LINES)。シリアル license。
