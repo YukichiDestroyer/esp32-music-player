@@ -26,6 +26,13 @@ Helix の部分のソースは RPSL の条件で、ほかの部分と一緒に�
 
 The Source Code of the Covered Code is available under the terms of the RPSL in this repository (the Helix files are unmodified, as distributed in arduino-libhelix 0.9.4).
 
+## PC の道具がネットから読むもの / Loaded at run time by the PC tools
+
+`pc_tools/lyrics_finder.html` は次のものを使うときにネットから読みます。このリポジトリには入っていません(not included in this repository)。
+
+- Transformers.js(Hugging Face、Apache License 2.0、jsDelivr から)と Whisper のモデル(OpenAI。Hugging Face の onnx-community から): 「時間を合わせる」のとき
+- LRCLIB(https://lrclib.net): 「探す」のとき。曲名・アーティスト・アルバム・長さを送ります。歌詞の著作権は、それぞれの権利者にあります
+
 ## 変えた部品 / Modified components
 
 - stb_vorbis 1.25: 2か所(チャンネルの配列の大きさを `STB_VORBIS_MAX_CHANNELS` に、`crc_table` を PSRAM へ)。2026-12-11。

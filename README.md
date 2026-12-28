@@ -26,6 +26,7 @@ Helix DNA Client technology included. Copyright (c) RealNetworks, Inc., 1995-200
 | `firmware/step157_v1/` | 音楽のプログラム(Arduino のスケッチ) |
 | `firmware/step157_v1/wifi_tool/` | Wi-Fi ツール(別のスケッチ。ビルドした .bin を SD の一番上に `wifitool.bin` で置く) |
 | `firmware/step157_v1/tools/` | 表を作るスクリプト・試験のファイルを作るスクリプト(Python) |
+| `pc_tools/` | PC の道具(ブラウザで開く): `lyrics_finder.html`(歌詞を探す・時間を合わせる)、`bpm_editor.html`(BPM を決める) |
 | `docs/` | 使う人向けの説明書 |
 | `licenses/` | 部品のライセンスの文 |
 
@@ -44,10 +45,11 @@ Helix DNA Client technology included. Copyright (c) RealNetworks, Inc., 1995-200
 
 ## ビルド済みのファイルを入れる
 
-[Releases](https://github.com/YukichiDestroyer/esp32-music-player/releases) の 2つのファイルを使います(このソフトが入っている本体の更新用です)。
+[Releases](https://github.com/YukichiDestroyer/esp32-music-player/releases) のファイルを使います(.bin は、このソフトが入っている本体の更新用です)。
 
 - `esp32-music-player-v1.0.ino.bin`: 音楽のプログラム。Wi-Fi モードのページから送るか、名前を `update.bin` に変えて SD の一番上に置き、本体の 設定 > SD と更新 >「SD から更新」。
 - `wifitool.bin`: Wi-Fi ツール。名前を変えずに SD の一番上に置きます。
+- `lyrics_finder.html`・`bpm_editor.html`: PC の道具。ダウンロードして Edge か Chrome で開きます。使い方は説明書の 11章・13章。
 
 ## 書き換えたソフトを入れる
 

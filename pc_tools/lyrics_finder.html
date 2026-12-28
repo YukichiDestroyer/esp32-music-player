@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>歌詞を探す・時間を合わせる</title>
+<!--
+  2026-12-21: 曲の .lrc(時間付きの歌詞)を PC で作るページ。Edge か Chrome で開く(ファイルをダブルクリック)。
+  ・「フォルダを開く」で曲のフォルダ(SD カードでもよい)を選ぶと、下のフォルダも含めて曲の一覧が出る(✓ は .lrc がある曲)。
+    「保存」でそのフォルダに 曲名.lrc を書く(本体は曲と同じフォルダの同じ名前の .lrc を読む)。
+    フォルダを開けないブラウザでは「曲を 1つ開く」。保存は .lrc のダウンロードになる。
+  ・1. ネットで探す: LRCLIB(lrclib.net、無料の歌詞の集まり)に、曲名・アーティスト・アルバム・長さを送って探す。
+       曲名とアーティストは MP3(ID3)・FLAC のタグ、なければファイル名「アーティスト - 曲名」から。欄で直せる。
+       送るのは この 4つだけ(音は送らない)。
+  ・2. 時間を自動で合わせる: 歌詞の文(貼るか、LRCLIB の時間なしの歌詞)に、声の聞き取り(Whisper、transformers.js)で時間を付ける。
+       AI はブラウザの中で動く(音は外へ出ない)。最初の 1回だけ AI のデータ(GPU: small 約560MB・base 約200MB、CPU: small 約240MB・base 約75MB)を Hugging Face から読み、ブラウザに残る。
+       聞き取った字と歌詞の字を並べて合わせ(編集距離の並べ方)、合った字の時間を行の頭にする。合わなかった行は前後から割り振る(黄色)。
+  ・直す: 行をクリックでその所から再生。再生しながら Enter で「選んだ行をいまの時間に → 次の行へ」。±0.1秒、全体をずらす。
+  ・.lrc の形: [mm:ss.xx]文。本体の lyrics.cpp の読み方(時間の無い [ti:] などの行は使わない。同じ時間の 2行目は下の段)。
+  ・ブラウザの MP3 のデコードは頭の詰め物を落とさないので、本体より約 0.026秒 遅れて出る(bpm_editor.html と同じ)。
+    MP3 のとき、聞き取った時間からこの分を引く。欄と .lrc は本体の時刻。
+-->
+<style>
+:root{--bg:#f6f7f9;--panel:#fff;--fg:#1d2329;--sub:#5b6773;--line:#d6dbe1;--acc:#0b6bcb;--bad:#d13b3b;--warn:#fff4c2;--warnfg:#7a5b00;--sel:#e7f0fb;--now:#d9f2de}
+@media (prefers-color-scheme:dark){:root{--bg:#121416;--panel:#1b1e21;--fg:#e6e9ec;--sub:#9aa4ae;--line:#30363c;--acc:#5aa9ff;--bad:#ff6b6b;--warn:#3d3410;--warnfg:#f0d77a;--sel:#1f2d3d;--now:#183323}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,"Noto Sans JP",sans-serif}
+header{padding:12px 16px;border-bottom:1px solid var(--line);background:var(--panel);display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+h1{font-size:18px;margin:0 12px 0 0}
+h2{font-size:15px;margin:0 0 6px}
+main{display:grid;grid-template-columns:minmax(220px,300px) minmax(0,1fr);gap:12px;padding:12px 16px}
+@media (max-width:860px){main{grid-template-columns:minmax(0,1fr)}}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:12px}
+button,label.btn{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--fg);cursor:pointer;white-space:nowrap}
+button.main{background:var(--acc);border-color:var(--acc);color:#fff}
+button:disabled{opacity:.45;cursor:default}
+select,input[type=text],input[type=number],textarea{font:inherit;padding:5px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
+input[type=text]{width:100%}
+textarea{width:100%;min-height:9em;resize:vertical}
+#songs{list-style:none;margin:0;padding:0;max-height:75vh;overflow:auto}
+#songs li{padding:6px 8px;border-radius:6px;cursor:pointer;word-break:break-all;font-size:14px}
+#songs li:hover{background:var(--sel)}
+#songs li.on{background:var(--sel);font-weight:bold}
+.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0}
+.grid{display:grid;grid-template-columns:6em minmax(0,1fr);gap:4px 8px;align-items:center}
+.sub{color:var(--sub);font-size:13px}
+#name{font-weight:bold;word-break:break-all}
+#msg{color:var(--sub);min-height:1.5em}
+#msg.err{color:var(--bad)}
+.dirty{color:var(--bad)}
+#results{list-style:none;margin:6px 0 0;padding:0;max-height:220px;overflow:auto}
+#results li{padding:5px 8px;border:1px solid var(--line);border-radius:6px;margin-bottom:4px;cursor:pointer;font-size:14px}
+#results li:hover{background:var(--sel)}
+#results li.on{background:var(--sel);border-color:var(--acc)}
+#lines{max-height:60vh;overflow:auto;border:1px solid var(--line);border-radius:6px}
+.ln{display:flex;gap:6px;align-items:center;padding:3px 6px;border-bottom:1px solid var(--line);cursor:pointer}
+.ln:last-child{border-bottom:none}
+.ln.sel{outline:2px solid var(--acc);outline-offset:-2px}
+.ln.now{background:var(--now)}
+.ln.guess .t{background:var(--warn);color:var(--warnfg)}
+.ln .t{font-family:ui-monospace,Consolas,monospace;font-size:13px;padding:1px 4px;border-radius:4px;min-width:5.4em;text-align:right}
+.ln .tx{flex:1;word-break:break-all}
+.ln .tx.empty{color:var(--sub);font-style:italic}
+.ln button{padding:0 6px;font-size:12px}
+progress{width:100%;height:10px}
+kbd{border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 4px;font-size:12px}
+details summary{cursor:pointer;color:var(--sub);font-size:13px}
+#heard{white-space:pre-wrap;font-size:13px;color:var(--sub);max-height:12em;overflow:auto}
+</style></head><body>
+<header>
+  <h1>歌詞を探す・時間を合わせる</h1>
+  <button id="openDir" class="main">フォルダを開く</button>
+  <label class="btn">曲を 1つ開く<input type="file" id="openFile" accept="audio/*,.mp3,.flac,.wav,.m4a,.ogg,.opus" hidden></label>
+  <span class="sub" id="dirName"></span>
+</header>
+<main>
+  <section class="panel"><div class="sub" id="listInfo">フォルダを開くと、曲の一覧が出ます(✓ は .lrc がある曲)。</div><ul id="songs"></ul></section>
+  <section>
+    <div class="panel">
+      <div id="name">曲を選んでください</div>
+      <div id="msg"></div>
+      <audio id="au" controls style="width:100%;margin-top:6px"></audio>
+    </div>
+
+    <div class="panel">
+      <h2>1. ネットで探す(LRCLIB)</h2>
+      <div class="grid">
+        <span class="sub">曲名</span><input type="text" id="qTitle">
+        <span class="sub">アーティスト</span><input type="text" id="qArtist">
+        <span class="sub">アルバム</span><input type="text" id="qAlbum">
+      </div>
+      <div class="row">
+        <button id="search" disabled>探す</button>
+        <span class="sub" id="qDur"></span>
+      </div>
+      <div class="sub">送るのは曲名・アーティスト・アルバム・長さだけです(lrclib.net へ)。</div>
+      <ul id="results"></ul>
+    </div>
+
+    <div class="panel">
+      <h2>2. 歌詞の文に時間を自動で合わせる(ブラウザの中の AI)</h2>
+      <textarea id="plain" placeholder="歌詞の文を 1行ずつ貼ってください(LRCLIB で時間のない歌詞を選ぶと、ここに入ります)"></textarea>
+      <div class="row">
+        <span class="sub">AI</span>
+        <select id="model">
+          <option value="onnx-community/whisper-small">small(日本語に強い・GPU 約560MB / CPU 約240MB)</option>
+          <option value="onnx-community/whisper-base">base(速い・日本語は弱い・GPU 約200MB / CPU 約75MB)</option>
+        </select>
+        <span class="sub">言葉</span>
+        <select id="lang"><option value="japanese">日本語</option><option value="english">英語</option></select>
+        <span class="sub">動かす所</span>
+        <select id="dev"><option value="webgpu">GPU(速い)</option><option value="wasm">CPU(遅いが、データが小さい)</option></select>
+        <button id="align" disabled>時間を合わせる</button>
+        <button id="stopAi" disabled>やめる</button>
+      </div>
+      <progress id="prog" value="0" max="1" hidden></progress>
+      <div class="sub" id="aiInfo">最初の 1回だけ AI のデータを読みます(ブラウザに残るので 2回目からは速い)。音はこの PC の外へ出ません。</div>
+      <details><summary>聞き取った字(参考)</summary><div id="heard"></div></details>
+    </div>
+
+    <div class="panel">
+      <h2>3. 確かめて直す・保存</h2>
+      <div class="row">
+        <button id="play" disabled>▶ 選んだ行から</button>
+        <button id="setNow" disabled>いまの時間に <kbd>Enter</kbd></button>
+        <button data-d="-0.1" disabled>−0.1秒</button><button data-d="0.1" disabled>+0.1秒</button>
+        <span class="sub">全体を</span>
+        <button data-all="-0.2" disabled>−0.2秒</button><button data-all="0.2" disabled>+0.2秒</button>
+        <button id="save" class="main" disabled>保存 <kbd>Ctrl+S</kbd></button>
+      </div>
+      <div id="lines"></div>
+      <div class="sub" style="margin-top:6px">
+        行をクリックで選ぶ、ダブルクリックでその所から再生。再生しながら <kbd>Enter</kbd> で「選んだ行をいまの時間に → 次の行へ」(叩いて合わせる)。
+        <kbd>↑</kbd><kbd>↓</kbd> 行を選ぶ、<kbd>Space</kbd> 再生・止める、<kbd>,</kbd><kbd>.</kbd> 選んだ行を ±0.1秒。
+        黄色の時間は、AI の字と合わなかったので前後から割り振った行です。
+      </div>
+    </div>
+  </section>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const SONG_RE=/\.(mp3|wav|flac|m4a|aac|ogg|opus|aif|aiff)$/i;
+const MP3_LAG=0.026;          // ブラウザの MP3 は本体より約 0.026秒 遅れて出る
+const LRCLIB='https://lrclib.net/api';
+let cur=null;                 // {name, handle, dir, file, lrc}
+let lines=[];                 // {t:秒(本体の時刻)|null, text, guess}
+let sel=0, dirty=false, lagNow=0, durNow=0;
+function msg(t,err){const m=$('msg');m.textContent=t;m.className=err?'err':''}
+function fmt(s){if(s==null||!isFinite(s))return '--:--.--';if(s<0)s=0;const m=Math.floor(s/60),r=s-m*60;return (m<10?'0':'')+m+':'+(r<10?'0':'')+r.toFixed(2)}
+function baseName(n){return n.replace(/\.[^.]+$/,'')}
+function touch(){dirty=true;$('name').classList.add('dirty');$('save').disabled=false}
+function clean(){dirty=false;$('name').classList.remove('dirty')}
+
+// ---------------- フォルダ・曲 ----------------
+let dirRoot=null,list=[];
+async function walk(dir,path,out){for await(const [name,h] of dir.entries()){
+  if(name.startsWith('.')||name=='System Volume Information')continue;
+  if(h.kind=='directory')await walk(h,path+name+'/',out);else if(SONG_RE.test(name))out.push({name:path+name,handle:h,dir:dir})}}
+async function hasLrc(s){try{await s.dir.getFileHandle(baseName(s.handle.name)+'.lrc');return true}catch(e){return false}}
+$('openDir').onclick=async()=>{
+  if(!window.showDirectoryPicker){msg('このブラウザはフォルダを開けません。Edge か Chrome で開くか、「曲を 1つ開く」を使ってください',1);return}
+  if(dirty&&!confirm('保存していない変更があります。捨てますか？'))return;
+  try{dirRoot=await showDirectoryPicker({mode:'readwrite'})}catch(e){return}
+  $('dirName').textContent=dirRoot.name;$('listInfo').textContent='読んでいます…';
+  list=[];await walk(dirRoot,'',list);list.sort((a,b)=>a.name.localeCompare(b.name,'ja'));
+  for(const s of list)s.lrc=await hasLrc(s);
+  renderList()};
+function renderList(){const ul=$('songs');ul.innerHTML='';
+  $('listInfo').textContent=list.length+' 曲(✓ は .lrc がある曲)';
+  list.forEach(s=>{const li=document.createElement('li');li.textContent=(s.lrc?'✓ ':'　')+s.name;
+    if(cur&&cur.name==s.name)li.className='on';li.onclick=()=>{if(dirty&&!confirm('保存していない変更があります。捨てますか？'))return;loadSong(s)};ul.appendChild(li)})}
+$('openFile').onchange=async function(){const f=this.files[0];this.value='';if(!f)return;
+  if(dirty&&!confirm('保存していない変更があります。捨てますか？'))return;
+  await loadSong({name:f.name,file:f,handle:null,dir:null,lrc:false})};
+
+let audioUrl=null;
+async function loadSong(s){
+  stopAi();cur=s;renderList();clean();
+  const f=s.file||await s.handle.getFile();cur.fileObj=f;
+  $('name').textContent=s.name;msg('');
+  if(audioUrl)URL.revokeObjectURL(audioUrl);audioUrl=URL.createObjectURL(f);$('au').src=audioUrl;
+  lagNow=/\.mp3$/i.test(f.name)?MP3_LAG:0;
+  durNow=0;$('qDur').textContent='';
+  $('au').onloadedmetadata=()=>{durNow=$('au').duration;$('qDur').textContent='長さ '+fmt(durNow).replace(/\.\d+$/,'')};
+  // タグ
+  let tag={};try{tag=await readTags(f)}catch(e){}
+  if(!tag.title){const b=baseName(f.name).replace(/^\d+[\s._-]+/,'');const m=b.split(/\s+-\s+/);if(m.length>=2){tag.artist=tag.artist||m[0];tag.title=m.slice(1).join(' - ')}else tag.title=b}
+  $('qTitle').value=tag.title||'';$('qArtist').value=tag.artist||'';$('qAlbum').value=tag.album||'';
+  $('results').innerHTML='';$('plain').value='';$('heard').textContent='';
+  lines=[];sel=0;
+  // 今の .lrc
+  if(s.dir){try{const h=await s.dir.getFileHandle(baseName(s.handle.name)+'.lrc');const txt=await (await h.getFile()).text();
+    lines=parseLrc(txt);$('plain').value=lines.map(l=>l.text).join('\n');msg('今の .lrc を読みました('+lines.length+' 行)')}catch(e){}}
+  renderLines();
+  for(const id of ['search','align','play','setNow'])$(id).disabled=false;
+  document.querySelectorAll('[data-d],[data-all]').forEach(b=>b.disabled=false);
+  $('save').disabled=!lines.length;
+}
+
+// ---------------- タグ(ID3v2・FLAC) ----------------
+async function readTags(f){
+  const head=new Uint8Array(await f.slice(0,Math.min(f.size,4*1024*1024)).arrayBuffer());
+  if(head[0]==0x49&&head[1]==0x44&&head[2]==0x33)return readId3(head);
+  if(head[0]==0x66&&head[1]==0x4C&&head[2]==0x61&&head[3]==0x43)return readFlac(head);
+  return {}}
+function dec(bytes,enc){try{
+  if(enc==0)return new TextDecoder('latin1').decode(bytes);
+  if(enc==1)return new TextDecoder('utf-16').decode(bytes);
+  if(enc==2)return new TextDecoder('utf-16be').decode(bytes);
+  return new TextDecoder('utf-8').decode(bytes)}catch(e){return ''}}
+function readId3(b){const ver=b[3],flags=b[5];const size=(b[6]<<21)|(b[7]<<14)|(b[8]<<7)|b[9];
+  let p=10,end=Math.min(b.length,10+size);const out={};
+  if(flags&0x40){const ex=ver==4?((b[10]<<21)|(b[11]<<14)|(b[12]<<7)|b[13]):((b[10]<<24)|(b[11]<<16)|(b[12]<<8)|b[13])+4;p+=ex}
+  const want=ver==2?{TT2:'title',TP1:'artist',TAL:'album'}:{TIT2:'title',TPE1:'artist',TALB:'album'};
+  while(p+(ver==2?6:10)<=end){
+    let id,sz,hs;
+    if(ver==2){id=String.fromCharCode(b[p],b[p+1],b[p+2]);sz=(b[p+3]<<16)|(b[p+4]<<8)|b[p+5];hs=6}
+    else{id=String.fromCharCode(b[p],b[p+1],b[p+2],b[p+3]);sz=ver==4?((b[p+4]<<21)|(b[p+5]<<14)|(b[p+6]<<7)|b[p+7]):((b[p+4]<<24)|(b[p+5]<<16)|(b[p+6]<<8)|b[p+7]);hs=10}
+    if(!/^[A-Z0-9]+$/.test(id)||sz<=0)break;
+    const key=want[id];
+    if(key&&p+hs+sz<=b.length){const d=b.subarray(p+hs,p+hs+sz);out[key]=dec(d.subarray(1),d[0]).replace(/\0[\s\S]*$/,'').trim()}
+    p+=hs+sz}
+  return out}
+function readFlac(b){let p=4;const out={};
+  while(p+4<=b.length){const last=b[p]&0x80,type=b[p]&0x7f,len=(b[p+1]<<16)|(b[p+2]<<8)|b[p+3];p+=4;
+    if(type==4&&p+len<=b.length){const dv=new DataView(b.buffer,b.byteOffset+p,len);let q=0;const vl=dv.getUint32(q,true);q+=4+vl;const n=dv.getUint32(q,true);q+=4;
+      for(let i=0;i<n&&q+4<=len;i++){const l=dv.getUint32(q,true);q+=4;const s=new TextDecoder().decode(b.subarray(p+q,p+q+l));q+=l;
+        const k=s.indexOf('=');if(k<0)continue;const name=s.slice(0,k).toUpperCase(),v=s.slice(k+1);
+        if(name=='TITLE')out.title=v;else if(name=='ARTIST')out.artist=v;else if(name=='ALBUM')out.album=v}}
+    p+=len;if(last)break}
+  return out}
+
+// ---------------- .lrc ----------------
+function parseLrc(txt){const out=[];let offset=0;
+  for(const raw of txt.split(/\r?\n/)){let q=raw.trim();const ts=[];
+    let m;while((m=/^\[([^\]]*)\]/.exec(q))){const tag=m[1];q=q.slice(m[0].length);
+      const t=/^(\d+):(\d+(?:\.\d+)?)$/.exec(tag.trim());
+      if(t)ts.push(+t[1]*60+ +t[2]);else if(/^offset:/i.test(tag))offset=parseInt(tag.slice(7))||0}
+    if(!ts.length)continue;q=q.replace(/<[^>]*>/g,'').trim();
+    for(const t of ts)out.push({t,text:q,guess:false})}
+  for(const l of out)l.t=Math.max(0,l.t-offset/1000);
+  out.sort((a,b)=>a.t-b.t);return out}
+function lrcText(){const L=[];const ti=$('qTitle').value.trim(),ar=$('qArtist').value.trim(),al=$('qAlbum').value.trim();
+  if(ti)L.push('[ti:'+ti+']');if(ar)L.push('[ar:'+ar+']');if(al)L.push('[al:'+al+']');
+  L.push('[by:lyrics_finder.html]');
+  for(const l of lines){if(l.t==null)continue;const t=Math.max(0,l.t);const m=Math.floor(t/60);const s=t-m*60;
+    L.push('['+(m<10?'0':'')+m+':'+(s<10?'0':'')+s.toFixed(2)+']'+l.text)}
+  return L.join('\n')+'\n'}
+
+// ---------------- 1. LRCLIB ----------------
+let results=[];
+$('search').onclick=async()=>{
+  const title=$('qTitle').value.trim(),artist=$('qArtist').value.trim(),album=$('qAlbum').value.trim();
+  if(!title){msg('曲名を入れてください',1);return}
+  $('search').disabled=true;msg('探しています…');results=[];$('results').innerHTML='';
+  try{
+    const seen=new Set();const add=a=>{for(const r of a)if(r&&!seen.has(r.id)){seen.add(r.id);results.push(r)}};
+    if(artist){const u=new URLSearchParams({track_name:title,artist_name:artist});if(album)u.set('album_name',album);if(durNow)u.set('duration',String(Math.round(durNow)));
+      const r=await fetch(LRCLIB+'/get?'+u);if(r.ok)add([await r.json()])}
+    {const u=new URLSearchParams({track_name:title});if(artist)u.set('artist_name',artist);
+      const r=await fetch(LRCLIB+'/search?'+u);if(r.ok)add(await r.json())}
+    if(results.length<3){const r=await fetch(LRCLIB+'/search?'+new URLSearchParams({q:(artist+' '+title).trim()}));if(r.ok)add(await r.json())}
+    // 並べ方: 時間付き > 長さが近い
+    const sc=r=>(r.syncedLyrics?0:100)+(r.instrumental?200:0)+(durNow&&r.duration?Math.min(99,Math.abs(r.duration-durNow)):50);
+    results.sort((a,b)=>sc(a)-sc(b));
+    renderResults();
+    if(!results.length)msg('見つかりませんでした。曲名を短くする・アーティストを消すなどして探し直すか、歌詞の文を貼って「2」を使ってください');
+    else msg(results.length+' 件見つかりました。選ぶと下の表に入ります');
+  }catch(e){msg('LRCLIB につながりませんでした: '+e.message,1)}
+  $('search').disabled=false};
+function renderResults(){const ul=$('results');ul.innerHTML='';
+  results.slice(0,30).forEach((r,i)=>{const li=document.createElement('li');
+    const d=r.duration?Math.round(r.duration):0;const near=durNow&&d?Math.abs(d-durNow):null;
+    li.innerHTML='';const b=document.createElement('b');b.textContent=r.trackName||'?';li.appendChild(b);
+    li.appendChild(document.createTextNode(' / '+(r.artistName||'?')+(r.albumName?' / '+r.albumName:'')));
+    const s=document.createElement('div');s.className='sub';
+    s.textContent=(r.instrumental?'歌なし':r.syncedLyrics?'時間付き':r.plainLyrics?'時間なし(2 で合わせる)':'歌詞なし')+
+      ' ・ 長さ '+(d?Math.floor(d/60)+':'+String(d%60).padStart(2,'0'):'?')+(near!=null?(near<=2?'(この曲と同じ)':'(この曲と '+Math.round(near)+'秒 ちがう)'):'');
+    li.appendChild(s);li.onclick=()=>pickResult(r,li);ul.appendChild(li)})}
+function pickResult(r,li){
+  if(lines.length&&dirty&&!confirm('今の表を置きかえますか？'))return;
+  document.querySelectorAll('#results li').forEach(x=>x.classList.remove('on'));li.classList.add('on');
+  if(r.syncedLyrics){lines=parseLrc(r.syncedLyrics);$('plain').value=lines.map(l=>l.text).join('\n');sel=0;renderLines();touch();
+    const dd=durNow&&r.duration?Math.abs(r.duration-durNow):0;
+    msg('時間付きの歌詞を入れました('+lines.length+' 行)。'+(dd>2?'長さが '+Math.round(dd)+'秒 ちがうので、ずれていないか聞いて確かめてください。':'再生して確かめ、よければ保存してください。'))}
+  else if(r.plainLyrics){$('plain').value=r.plainLyrics;msg('時間のない歌詞を「2」に入れました。「時間を合わせる」を押してください')}
+  else msg('この曲は歌詞がありません(歌なし)',1)}
+
+// ---------------- 3. 表 ----------------
+function renderLines(){const box=$('lines');box.innerHTML='';
+  if(!lines.length){box.innerHTML='<div class="sub" style="padding:8px">まだ歌詞がありません。1 で探すか、2 で時間を合わせてください。</div>';return}
+  lines.forEach((l,i)=>{const d=document.createElement('div');d.className='ln'+(i==sel?' sel':'')+(l.guess?' guess':'');d.dataset.i=i;
+    const t=document.createElement('span');t.className='t';t.textContent=fmt(l.t);
+    const x=document.createElement('span');x.className='tx'+(l.text?'':' empty');x.textContent=l.text||'(間)';
+    x.title='ダブルクリック以外で選ぶ。文を直すときは右の「直す」';
+    const e=document.createElement('button');e.textContent='直す';e.title='この行の文を直す';
+    e.onclick=ev=>{ev.stopPropagation();const v=prompt('この行の文',l.text);if(v==null)return;l.text=v.trim();touch();renderLines()};
+    const del=document.createElement('button');del.textContent='×';del.title='この行を消す';
+    del.onclick=ev=>{ev.stopPropagation();lines.splice(i,1);if(sel>=lines.length)sel=lines.length-1;touch();renderLines()};
+    d.append(t,x,e,del);d.onclick=()=>select(i);d.ondblclick=()=>{select(i);playFrom(i)};box.appendChild(d)})}
+function select(i,scroll){if(!lines.length)return;sel=Math.max(0,Math.min(lines.length-1,i));
+  document.querySelectorAll('.ln').forEach(e=>e.classList.toggle('sel',+e.dataset.i==sel));
+  if(scroll){const e=document.querySelector('.ln.sel');if(e)e.scrollIntoView({block:'nearest'})}}
+// 本体の時刻 ↔ ブラウザの再生位置
+const toPlay=t=>t+lagNow, fromPlay=p=>p-lagNow;
+function playFrom(i){const l=lines[i];if(!l)return;const au=$('au');au.currentTime=Math.max(0,toPlay((l.t||0)-1));au.play()}
+$('play').onclick=()=>playFrom(sel);
+function setNow(){if(!lines.length)return;const t=fromPlay($('au').currentTime);lines[sel].t=+Math.max(0,t).toFixed(2);lines[sel].guess=false;
+  touch();renderLines();select(sel+1,true)}
+$('setNow').onclick=setNow;
+function nudge(d){const l=lines[sel];if(!l||l.t==null)return;l.t=+Math.max(0,l.t+d).toFixed(2);l.guess=false;touch();renderLines()}
+document.querySelectorAll('[data-d]').forEach(b=>b.onclick=()=>nudge(+b.dataset.d));
+document.querySelectorAll('[data-all]').forEach(b=>b.onclick=()=>{const d=+b.dataset.all;for(const l of lines)if(l.t!=null)l.t=+Math.max(0,l.t+d).toFixed(2);touch();renderLines();
+  msg('全体を '+(d>0?'+':'')+d+'秒 ずらしました')});
+// 再生中の行を色で
+setInterval(()=>{const au=$('au');if(!lines.length)return;const t=fromPlay(au.currentTime);let k=-1;
+  for(let i=0;i<lines.length;i++)if(lines[i].t!=null&&lines[i].t<=t+0.02)k=i;
+  document.querySelectorAll('.ln').forEach(e=>e.classList.toggle('now',+e.dataset.i==k))},100);
+document.addEventListener('keydown',e=>{
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()=='s'){e.preventDefault();if(!$('save').disabled)save();return}
+  const a=document.activeElement;if(a&&(a.tagName=='INPUT'||a.tagName=='TEXTAREA'||a.tagName=='SELECT'))return;
+  if(!cur)return;
+  if(e.key=='Enter'){e.preventDefault();setNow()}
+  else if(e.key=='ArrowDown'){e.preventDefault();select(sel+1,true)}
+  else if(e.key=='ArrowUp'){e.preventDefault();select(sel-1,true)}
+  else if(e.key==' '){e.preventDefault();const au=$('au');au.paused?au.play():au.pause()}
+  else if(e.key==','){nudge(-0.1)}else if(e.key=='.'){nudge(0.1)}});
+
+// ---------------- 保存 ----------------
+async function save(){if(!cur||!lines.length)return;const text=lrcText();
+  const fname=baseName(cur.handle?cur.handle.name:cur.name)+'.lrc';
+  if(cur.dir){try{
+      let exists=false;try{await cur.dir.getFileHandle(fname);exists=true}catch(e){}
+      if(exists&&!cur.lrcOk&&!confirm(fname+' はもうあります。書きかえますか？'))return;
+      const h=await cur.dir.getFileHandle(fname,{create:true}),w=await h.createWritable();await w.write(text);await w.close();
+      cur.lrcOk=true;cur.lrc=true;clean();renderList();msg(fname+' を保存しました('+lines.length+' 行)');return}
+    catch(e){msg('保存できませんでした: '+e.message+'。ダウンロードにします',1)}}
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:'text/plain'}));a.download=fname;a.click();
+  clean();msg(fname+' をダウンロードしました。曲と同じフォルダに入れてください')}
+$('save').onclick=save;
+window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue=''}});
+
+// ---------------- 2. 聞き取り(Whisper)と並べ合わせ ----------------
+let worker=null,aiBusy=false;
+const WORKER_SRC=`
+let pipe=null,pipeKey='',pipeDev='';
+self.onmessage=async e=>{const m=e.data;let stage='AI の部品の読み込み',device='wasm';
+  try{
+    const T=await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3');
+    T.env.allowLocalModels=false;
+    const key=m.model+'/'+m.dev;
+    if(!pipe||pipeKey!==key){
+      let dtype='q8';stage='AI のデータの読み込み・準備';
+      if(m.dev==='webgpu'&&self.navigator.gpu){try{const ad=await navigator.gpu.requestAdapter();if(ad){device='webgpu';dtype={encoder_model:'fp32',decoder_model_merged:'q4'}}}catch(_){}}
+      const files={};
+      pipe=await T.pipeline('automatic-speech-recognition',m.model,{device,dtype,progress_callback:p=>{
+        if(p.status==='progress'&&p.total){files[p.file]=[p.loaded,p.total];let a=0,b=0;for(const k in files){a+=files[k][0];b+=files[k][1]}
+          self.postMessage({type:'load',loaded:a,total:b})}}});
+      pipeKey=key;pipeDev=device;self.postMessage({type:'ready',device})}
+    device=pipeDev;stage='聞き取り';
+    self.postMessage({type:'start'});
+    const opt={chunk_length_s:30,stride_length_s:5,return_timestamps:true,task:'transcribe'};
+    if(m.lang)opt.language=m.lang;
+    const out=await pipe(m.audio,opt);
+    self.postMessage({type:'done',chunks:out.chunks||[],text:out.text||''});
+  }catch(err){self.postMessage({type:'error',message:'['+stage+' / '+(device==='webgpu'?'GPU':'CPU')+'] '+String(err&&err.message||err)})}};`;
+function getWorker(){if(worker)return worker;
+  const url=URL.createObjectURL(new Blob([WORKER_SRC],{type:'text/javascript'}));
+  // {type:'module'} は使わない: ダブルクリックで開いた(file:)ページでは Edge で始まらない(12-21 に確かめた)。中の import() は classic でも動く
+  worker=new Worker(url);return worker}
+function stopAi(){if(worker&&aiBusy){worker.terminate();worker=null}aiBusy=false;$('stopAi').disabled=true;$('align').disabled=!cur;$('prog').hidden=true}
+$('stopAi').onclick=()=>{stopAi();$('aiInfo').textContent='やめました'};
+
+async function decode16k(f){
+  const ac=new (window.AudioContext||window.webkitAudioContext)();
+  let buf;try{buf=await ac.decodeAudioData(await f.arrayBuffer())}finally{ac.close()}
+  const n=Math.ceil(buf.duration*16000);
+  const off=new OfflineAudioContext(1,n,16000);const s=off.createBufferSource();s.buffer=buf;s.connect(off.destination);s.start();
+  const r=await off.startRendering();return r.getChannelData(0)}
+
+$('align').onclick=async()=>{
+  const plain=$('plain').value.split(/\r?\n/).map(s=>s.replace(/\[[^\]]*\]/g,'').trim());
+  while(plain.length&&!plain[plain.length-1])plain.pop();
+  if(!plain.some(s=>s)){msg('歌詞の文を「2」に貼ってください',1);return}
+  if(lines.length&&dirty&&!confirm('今の表を置きかえますか？'))return;
+  aiBusy=true;$('align').disabled=true;$('stopAi').disabled=false;$('prog').hidden=false;$('prog').removeAttribute('value');
+  $('aiInfo').textContent='音を読んでいます…';
+  let audio;try{audio=await decode16k(cur.fileObj)}catch(e){msg('この曲はブラウザで読めませんでした: '+e.message,1);stopAi();return}
+  const dur=audio.length/16000;
+  const w=getWorker();const t0=performance.now();let ticker=null;
+  const done=new Promise((res,rej)=>{w.onmessage=e=>{const m=e.data;
+    if(m.type=='load'){$('prog').max=m.total;$('prog').value=m.loaded;$('aiInfo').textContent='AI のデータを読んでいます… '+(m.loaded/1048576).toFixed(0)+' / '+(m.total/1048576).toFixed(0)+' MB'}
+    else if(m.type=='ready'){$('aiInfo').textContent='AI の用意ができました('+(m.device=='webgpu'?'GPU':'CPU')+' で動きます)'}
+    else if(m.type=='start'){$('prog').removeAttribute('value');const st=performance.now();
+      ticker=setInterval(()=>{$('aiInfo').textContent='聞き取っています… '+((performance.now()-st)/1000).toFixed(0)+'秒(曲の長さ '+fmt(dur).replace(/\.\d+$/,'')+')'},1000)}
+    else if(m.type=='done')res(m);else if(m.type=='error')rej(new Error(m.message))};
+    w.onerror=e=>rej(new Error(e.message||'AI を動かせませんでした'))});
+  w.postMessage({audio,model:$('model').value,lang:$('lang').value,dev:$('dev').value},[audio.buffer]);
+  let out;try{out=await done}catch(e){clearInterval(ticker);msg('AI でつまずきました: '+e.message,1);$('aiInfo').textContent='つまずいた所: '+e.message;stopAi();return}
+  clearInterval(ticker);aiBusy=false;stopAi();
+  $('heard').textContent=out.chunks.map(c=>'['+fmt(c.timestamp[0])+'] '+c.text.trim()).join('\n');
+  const res=alignLyrics(plain,out.chunks,dur);
+  lines=res.lines;sel=0;renderLines();touch();
+  $('aiInfo').textContent='終わりました('+((performance.now()-t0)/1000).toFixed(0)+'秒)。';
+  msg('時間を付けました。AI の字と合ったのは '+res.hit+' / '+res.total+' 行。黄色の行は前後から割り振った時間です。再生して確かめてください');
+};
+
+// 字をそろえる: 全角→半角、カタカナ→ひらがな、小文字、記号と空白を消す
+function norm(s){s=s.normalize('NFKC').toLowerCase().replace(/[\u30a1-\u30f6]/g,c=>String.fromCharCode(c.charCodeAt(0)-0x60));
+  return Array.from(s).filter(c=>/[\p{L}\p{N}]/u.test(c))}
+// 歌詞の字の列 A と聞き取った字の列 B を、編集距離で並べる(B の頭と終わりは飛ばしてよい)
+function alignLyrics(plain,chunks,dur){
+  // B: 聞き取った字。字ごとの時間は、かたまりの始まり〜終わりで割り振る
+  const B=[],BT=[];
+  chunks.forEach((c,k)=>{let s=c.timestamp[0],e=c.timestamp[1];if(s==null)return;
+    if(e==null||e<=s)e=k+1<chunks.length&&chunks[k+1].timestamp[0]!=null?chunks[k+1].timestamp[0]:Math.min(dur,s+5);
+    const ch=norm(c.text);ch.forEach((x,i)=>{B.push(x);BT.push(s+(e-s)*i/Math.max(1,ch.length))})});
+  // A: 歌詞の字。どの行の字か
+  const A=[],AL=[],AK=[];const per=plain.map(()=>0);   // AK: 行の中で何文字目か
+  plain.forEach((s,li)=>{for(const x of norm(s)){A.push(x);AL.push(li);AK.push(per[li]);per[li]++}});
+  const n=A.length,m=B.length;
+  const lineHit=plain.map(()=>[]);   // その行で合った字の B での位置
+  if(n&&m&&n*m<=12e6){
+    const W=m+1;const D=new Int32Array((n+1)*W),P=new Uint8Array((n+1)*W);   // P: 1=斜め 2=上(A を飛ばす) 3=左(B を飛ばす)
+    const GA=1,GB=1,MIS=1;
+    for(let j=0;j<=m;j++){D[j]=0;P[j]=3}                // B の頭は飛ばしてよい
+    for(let i=1;i<=n;i++){D[i*W]=i*GA;P[i*W]=2;
+      for(let j=1;j<=m;j++){const k=i*W+j;let best=D[k-W-1]+(A[i-1]===B[j-1]?0:MIS),p=1;
+        const up=D[k-W]+GA;if(up<best){best=up;p=2}
+        const lf=D[k-1]+GB;if(lf<best){best=lf;p=3}
+        D[k]=best;P[k]=p}}
+    // B の終わりも飛ばしてよい: 最後の行で一番小さい所から戻る
+    let i=n,j=0,bv=Infinity;for(let jj=0;jj<=m;jj++)if(D[n*W+jj]<bv){bv=D[n*W+jj];j=jj}
+    while(i>0&&j>0){const p=P[i*W+j];
+      if(p==1){if(A[i-1]===B[j-1])lineHit[AL[i-1]].push([j-1,AK[i-1]]);i--;j--}
+      else if(p==2)i--;else j--}}
+  // 行の頭: 合った字が 2つ以上、かつ行の字の 3割以上なら、合った最初の字の時間(その字の行の中の位置の分だけ前へ)
+  const out=plain.map(t=>({t:null,text:t,guess:true}));let hit=0;
+  plain.forEach((s,li)=>{const h=lineHit[li];if(!s||per[li]==0)return;
+    // h は後ろから戻りながら集めたので、最後の要素が一番前の字。その字が行の k 文字目なら、字 k 個分 前へ
+    if(h.length>=Math.min(2,per[li])&&h.length>=per[li]*0.3){const [j,kk]=h[h.length-1];
+      const step=j+1<BT.length?Math.min(0.4,Math.max(0,BT[j+1]-BT[j])):0.25;
+      out[li].t=Math.max(0,BT[j]-kk*step);out[li].guess=false;hit++}});
+  // 前より早い時間は外す(順番を守る)
+  let last=-1;for(const l of out){if(l.t==null)continue;if(l.t<last){l.t=null;l.guess=true;hit--}else last=l.t}
+  // 時間の無い行は、前後の時間の間を字の数で割り振る
+  const wgt=plain.map((s,i)=>Math.max(1,per[i]));
+  let k=0;while(k<out.length){if(out[k].t!=null){k++;continue}
+    let a=k;while(k<out.length&&out[k].t==null)k++;const b=k;
+    let t0,t1;
+    if(a==0&&b==out.length){t0=0;t1=dur}                       // 1つも合わなかった: 曲の頭から終わりまで
+    else{t0=a>0?out[a-1].t:Math.max(0,out[b].t-sumW(0,b)*0.35);
+      t1=b<out.length?out[b].t:Math.min(dur,t0+sumW(a,b)*0.35+3)}
+    const w0=a>0?wgt[a-1]:0;let tot=w0;for(let i=a;i<b;i++)tot+=wgt[i];
+    let acc=w0;for(let i=a;i<b;i++){out[i].t=t0+(t1-t0)*acc/Math.max(1,tot);acc+=wgt[i]}}
+  function sumW(a,b){let s=0;for(let i=a;i<b;i++)s+=wgt[i];return s}
+  for(const l of out)l.t=+Math.max(0,l.t-lagNow).toFixed(2);
+  const total=plain.filter(s=>s).length;
+  return {lines:out,hit:Math.max(0,hit),total}}
+</script>
+</body></html>
