@@ -1,4 +1,5 @@
 // step51: Wi-Fi モードでスマホ・PC のブラウザに出すページ(1枚だけ。中の JavaScript が /api/... を呼ぶ)
+// step149: 設定に jack(有線イヤホン)を足した(SETS・SDEF)
 // step142: 設定に als・alk(アラームで鳴らすもの・アラーム音)を足した(SETS・SDEF)
 // step141: 設定に alm・alh・alt・alv(アラーム)を足した(SETS・SDEF)
 // step140: 設定に ledm・ledb・ledg・ledr(LED の役目)を足した(SETS・SDEF)
@@ -227,7 +228,7 @@ canvas{display:block;width:100%}
 <div class="tab" id="t_dev" hidden>
 <h2>ソフトの更新</h2>
 <div class="box">
-  <div class="sub">音楽のプログラムをビルドしてできる「〜.ino.bin」を選ぶ(.merged.bin・.bootloader.bin・.partitions.bin ではない方。例: step145_license.ino.bin。wifi_tool.ino.bin・wifitool.bin ではない)。送り終わると本体が再起動して、新しい音楽のプログラムで起きる。</div>
+  <div class="sub">音楽のプログラムをビルドしてできる「〜.ino.bin」を選ぶ(.merged.bin・.bootloader.bin・.partitions.bin ではない方。例: esp32-music-player-v1.0.ino.bin。wifi_tool.ino.bin・wifitool.bin ではない)。送り終わると本体が再起動して、新しい音楽のプログラムで起きる。</div>
   <div class="bar"><label class="btn">.bin を選んで更新<input type="file" id="fw" accept=".bin" hidden></label></div>
   <div id="fwmsg"></div>
   <progress id="fwprog" max="100" value="0" hidden></progress>
@@ -527,8 +528,10 @@ var SETS=[
  ['offu','USB 消えるまで',['電池と同じ','しない','30秒','40秒','1分','2分']],     // step84
  ['auto','止めたまま 自動で切る',['しない','5分','10分','20分','30分','60分']],
  ['blog','電池の記録(SD の .batlog)',['オフ','オン']],                         // step85
+ ['btw','有線のとき BT',['今まで通り(イヤホンを探す)','探さない']],         // step146
  ['keym','十字キー',['標準(上下 = 1行・音量、左右 = 1画面・曲)','今まで通り(上 = 前、下 = 次)']],   // step138
  ['bswp','戻る・メニュー',['ふつう','入れ替え']],                          // step138
+ ['jack','有線イヤホン',['使わない','抜いたら一時停止','一時停止+リモコンのボタン']],   // step149
  ['sks','短く飛ぶ',['5秒','10秒','15秒','30秒']],
  ['skl','長く飛ぶ',['30秒','1分','2分','3分','5分','10分']],
  ['vlw','音量の上限 有線',VL],
@@ -568,8 +571,8 @@ var FA=['なし','シャッフル','リピート','BT/有線','','','プレイ�
  'フォルダを開く','プレイリストを開く','再生中のリスト','BT機器','イコライザー','設定','画面を消す','スリープタイマー','','','表示','視覚化','譜面','BPM を決める'];
 var FG=['再生','エフェクト','開く'];
 var FKN=['F1 短く押す','F1 長く押す','F2 短く押す','F2 長く押す','F3 短く押す','F3 長く押す'];
-var SDEF={bl:3,sty:0,col:0,dim:2,off:2,auto:2,sks:1,skl:1,vlw:0,vlb:0,dsp:1,artv:0,batv:0,rg:1,xf:0,xfa:0,vzb:0,xfb:0,xfq:0,dimu:0,offu:0,blog:0,vzf:1,gmf:0,gms:1,anim:1,topc:0,keym:0,bswp:0,ledm:0,ledb:1,ledg:2,ledr:3,alm:0,alh:7,alt:0,alv:3,als:0,alk:0,shuf:0,rep:0,spd:100,pit:0,eqp:0,eqc:[0,0,0,0,0],
- fk:[1,4,2,13,3,20],pd:[1,2,3,4,5,6,18,21,7,8,9,10,15,24,0,0,11,12,13,14,16,17,22,23]};
+var SDEF={bl:3,sty:0,col:0,dim:2,off:2,auto:2,sks:1,skl:1,vlw:0,vlb:0,dsp:1,artv:0,batv:0,rg:1,xf:0,xfa:0,vzb:0,xfb:0,xfq:0,dimu:0,offu:0,blog:0,vzf:1,gmf:0,gms:1,anim:1,topc:0,keym:0,bswp:0,ledm:0,ledb:1,ledg:2,ledr:3,alm:0,alh:7,alt:0,alv:3,als:0,alk:0,btw:1,shuf:0,rep:0,spd:100,pit:0,eqp:0,eqc:[0,0,0,0,0],
+ fk:[1,4,2,13,3,20],pd:[1,2,3,4,5,6,18,21,7,8,9,10,15,24,0,0,11,12,13,14,16,17,22,23],jack:2};
 var SV=null;
 function sec(s){return s>=60&&s%60==0?(s/60)+'分':s+'秒'}
 function faName(a){var s=(a==4||a==5)?SKS[SV.sks]:(a==19||a==20)?SKL[SV.skl]:0;if(s)return sec(s)+((a==4||a==19)?'戻る':'進む');return FA[a]}

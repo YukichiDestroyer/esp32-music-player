@@ -15,7 +15,6 @@
 namespace eq {
 
 const uint16_t FREQS[BANDS] = { 60, 250, 1000, 4000, 12000 };
-static const double FS = 44100.0;
 static const double QV = 0.8;
 static const int    CB = 28;                  // 係数の小数のビット数
 static const int    SH = 12;                  // 信号の小数のビット数
@@ -40,18 +39,19 @@ static float mag(const float* c, float w) {
   return sqrtf((nr * nr + ni * ni) / (dr * dr + di * di));
 }
 
-void design(const int8_t* g, Coefs& out) {
+void design(const int8_t* g, Coefs& out, double fs) {
   float cf[BANDS][5];
   out.any = false;
   for (int k = 0; k < BANDS; k++) {
     int db = g[k];
     if (db > GAIN_MAX) db = GAIN_MAX;
     if (db < -GAIN_MAX) db = -GAIN_MAX;
+    if (FREQS[k] * 2.2 > fs) db = 0;           // step154: 周波数の低い音では、出せない高さのバンドは使わない
     out.on[k] = db != 0;
     if (!out.on[k]) { for (int i = 0; i < 5; i++) out.c[k][i] = 0; continue; }
     out.any = true;
     double A  = pow(10.0, db / 40.0);
-    double w  = 2 * M_PI * FREQS[k] / FS;
+    double w  = 2 * M_PI * FREQS[k] / fs;
     double al = sin(w) / (2 * QV);
     double c  = cos(w);
     double a0 = 1 + al / A;
@@ -66,7 +66,7 @@ void design(const int8_t* g, Coefs& out) {
   if (out.any) {
     for (int i = 0; i < 96; i++) {
       float f = 20.0f * powf(1000.0f, i / 95.0f);
-      float w = 2.0f * (float)M_PI * f / (float)FS;
+      float w = 2.0f * (float)M_PI * f / (float)fs;
       float m = 1.0f;
       for (int k = 0; k < BANDS; k++) if (out.on[k]) m *= mag(cf[k], w);
       if (m > mx) mx = m;

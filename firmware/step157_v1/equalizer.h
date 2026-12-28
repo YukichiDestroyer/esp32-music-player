@@ -20,7 +20,7 @@ struct Coefs {
 };
 
 // 各バンドの強さ(dB、-12〜+12)から係数とプリアンプを作る(どこから呼んでもよい。状態には触らない)
-void design(const int8_t* g, Coefs& out);
+void design(const int8_t* g, Coefs& out, double fs = 44100.0);   // step154: fs = 音の周波数
 // ここから下は、音を通す側(1つのタスク)だけが呼ぶ
 void use(const Coefs& c);                     // この係数に切り替える(途中から入れてもつながる)
 bool active();
