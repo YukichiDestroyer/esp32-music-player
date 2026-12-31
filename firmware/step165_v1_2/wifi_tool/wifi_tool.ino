@@ -33,7 +33,7 @@
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 
-const char* TOOL_VERSION = "wifi_tool_v1.1";
+const char* TOOL_VERSION = "wifi_tool_v1.2";
 bool swapMB = false;                             // step138: 戻る・メニューの入れ替え(NVS "settings" "bswp")
 const char* HOME_NAME    = "esp32-player";      // 家の Wi-Fi では http://esp32-player.local
 const char* WEB_USER     = "player";            // 家の Wi-Fi でページを開くときの名前(パスワードは本体の Wi-Fi と同じ)

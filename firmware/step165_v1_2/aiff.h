@@ -16,5 +16,6 @@ struct AiffFmt {
   char comp[5];                        // AIFC の圧縮の種類(AIFF は "NONE"、WAV は "WAV ")
   uint32_t start, bytes;               // 音の頭と大きさ(1組の倍数にそろえる)
   uint8_t kind;                        // step111: PK_INT / PK_FLOAT / PK_U8
+  uint32_t mask;                       // step164: WAV のチャンネルの並び(dwChannelMask。0 = 書いていない)
   uint16_t wavFormat;                  // step111: WAV の形式の番号(1 = PCM、3 = 浮動小数点。0xFFFE は中の番号)
 };

@@ -8,6 +8,7 @@
 
 namespace fl {
 
+const int MAX_CH = 8;                     // step164: 3〜8ch も(出すのは全部のチャンネル。左右に混ぜるのは呼ぶ側)
 const int MAX_BLOCK = 16384;              // step115: 88.2k〜192k の FLAC は 8192・16384 のことがある(作業用 PSRAM 2×64KB)
 
 struct StreamInfo {
@@ -33,16 +34,20 @@ public:
   uint64_t frameSample() const { return curSample; }
   // target サンプル目を含むフレームの頭へ飛ぶ。skip = そのフレームで捨てるサンプル数(足りなければ次のフレームも捨てる)
   bool seek(uint64_t target, uint32_t* skip);
+  uint8_t  skipCh = 0;                 // step164: 使わないチャンネル(bit)。読み飛ばすだけで音にしない(3ch 以上の「.1」)。open で 0 に戻る
   uint32_t errors = 0;                 // 読めずに飛ばしたフレームの数
 
 private:
-  static const int IN_BYTES = 8192;
+  static const int IN_BYTES = 16384;   // step164: 8192 → 16384
+  bool     noPred = false;             // 今のチャンネルは使わない(skipCh)
   tg::ReadAt rd = nullptr;
   void*    ctx = nullptr;
   uint32_t fileSize = 0, filePos = 0;
   StreamInfo si = {};
   uint8_t* in = nullptr;
-  int32_t* chBuf[2] = { nullptr, nullptr };
+  int32_t* chBuf[MAX_CH] = {};         // step164: 3ch 目からは open で取る(曲のブロックの大きさ × チャンネルの数)
+  int32_t* extra = nullptr;
+  uint32_t extraN = 0;                 // extra に入るサンプルの数(全部のチャンネルの合計)
   int      ip = 0, il = 0;
   uint32_t acc = 0;
   int      nb = 0;
@@ -67,6 +72,14 @@ private:
   bool readHeader(uint8_t b1);
   bool subframe(int32_t* x, int n, int bps);
   bool residual(int32_t* x, int n, int order);
+  // step116: 予測の残りを RB 個ずつ rb(この中、内蔵 RAM)に読み、すぐ予測を足して x に書く(PSRAM の x を 1回だけ書く)
+  static const int RB = 256;
+  int32_t  rb[RB];
+  uint8_t  pk = 0;                     // 0〜4 = 決まった予測の次数、5 = LPC(32bit)、6 = LPC(64bit)
+  uint8_t  pOrder = 0;
+  int8_t   pShift = 0;
+  int32_t  pCo[32];
+  void applyPred(int32_t* x, int i0, int cnt);
   bool decodeFrame();
 };
 

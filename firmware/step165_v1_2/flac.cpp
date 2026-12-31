@@ -1,6 +1,7 @@
 // step63: FLAC のデコーダーとタグ読み
 // 動作確認済み(2026-11-22 実機)
 #pragma GCC optimize ("O2")
+// step116: 予測の残りを読みながら予測を足す(residual → applyPred。未検証、計算は前と同じ)
 #include "flac.h"
 #include <string.h>
 #include <strings.h>
@@ -76,17 +77,31 @@ void Decoder::end() {
   heap_caps_free(in);
   heap_caps_free(chBuf[0]);
   heap_caps_free(chBuf[1]);
+  heap_caps_free(extra);               // step164
+  extra = nullptr;
+  extraN = 0;
   in = nullptr;
   chBuf[0] = chBuf[1] = nullptr;
 }
 
 bool Decoder::open(tg::ReadAt r, void* c, uint32_t size, const StreamInfo& info) {
-  if (!in) return false;
+  if (!in || info.channels < 1 || info.channels > MAX_CH) return false;
+  // step164: 3ch 目からの分。前の曲と同じ大きさなら使い回す
+  uint32_t need = info.channels > 2 ? (info.channels - 2) * (info.maxBlock < (uint32_t)MAX_BLOCK ? info.maxBlock : (uint32_t)MAX_BLOCK) : 0;
+  if (need != extraN) {
+    heap_caps_free(extra);
+    extraN = 0;
+    extra = need ? (int32_t*)heap_caps_malloc(need * 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : nullptr;
+    if (need && !extra) return false;
+    extraN = need;
+  }
+  for (int c = 2; c < MAX_CH; c++) chBuf[c] = c < info.channels ? extra + (c - 2) * (need / (info.channels - 2)) : nullptr;
   rd = r;
   ctx = c;
   fileSize = size;
   si = info;
   errors = 0;
+  skipCh = 0;
   rewind();
   return true;
 }
@@ -107,7 +122,8 @@ uint32_t Decoder::bytePos() const { return filePos + pad - (il - ip) - nb / 8; }
 bool Decoder::refill() {
   if (filePos >= fileSize) return false;
   uint32_t want = fileSize - filePos;
-  if (want > (uint32_t)IN_BYTES) want = IN_BYTES;
+  uint32_t most = IN_BYTES - (filePos & 511);   // step164: 終わりを SD の 512 バイトの区切りにそろえる(次から半端な読み方をしない)
+  if (want > most) want = most;
   int n = rd(ctx, filePos, in, (int)want);
   if (n <= 0) return false;
   filePos += n;
@@ -238,6 +254,7 @@ bool Decoder::readHeader(uint8_t b1) {
   int bits = szCode ? SIZES[szCode] : si.bits;
   int chans = chCode <= 7 ? chCode + 1 : 2;
   if (rate != si.rate || bits != si.bits || chans != si.channels || block > (uint32_t)MAX_BLOCK || block == 0) return false;
+  if (chans > 2 && block > extraN / (chans - 2)) return false;   // step164
 
   hBlock = block;
   hChan = chCode;
@@ -275,25 +292,86 @@ bool Decoder::residual(int32_t* x, int n, int order) {
   for (int p = 0; p < parts; p++) {
     int end = (p + 1) * each;
     int k = getU(pBits);
-    if (k == esc) {
-      int raw = getU(5);
-      for (; i < end; i++) x[i] = getS(raw);
-    } else if (k == 0) {
-      for (; i < end; i++) {
-        uint32_t q;
-        if (!unary(&q)) return false;
-        x[i] = (int32_t)(q >> 1) ^ -(int32_t)(q & 1);
+    int raw = k == esc ? getU(5) : 0;
+    while (i < end) {                  // step116: RB 個ずつ rb に読んで、すぐ予測を足す
+      int cnt = end - i < RB ? end - i : RB;
+      int32_t* r = rb;
+      if (k == esc) {
+        for (int c = 0; c < cnt; c++) r[c] = getS(raw);
+      } else if (k == 0) {
+        for (int c = 0; c < cnt; c++) {
+          uint32_t q;
+          if (!unary(&q)) return false;
+          r[c] = (int32_t)(q >> 1) ^ -(int32_t)(q & 1);
+        }
+      } else {
+        for (int c = 0; c < cnt; c++) {
+          uint32_t q;
+          if (!unary(&q)) return false;
+          uint32_t u = (q << k) | getU(k);
+          r[c] = (int32_t)(u >> 1) ^ -(int32_t)(u & 1);
+        }
       }
-    } else {
-      for (; i < end; i++) {
-        uint32_t q;
-        if (!unary(&q)) return false;
-        uint32_t u = (q << k) | getU(k);
-        x[i] = (int32_t)(u >> 1) ^ -(int32_t)(u & 1);
-      }
+      if (!noPred) applyPred(x, i, cnt);
+      i += cnt;
     }
   }
   return true;
+}
+
+// step116: rb の cnt 個に予測を足して x[i0..] に書く(前は x に残りを書いてから、もう 1回 x を回して足していた。計算は同じ)
+void Decoder::applyPred(int32_t* x, int i0, int cnt) {
+  const int32_t* __restrict r = rb;
+  int32_t* __restrict p = x + i0;
+  switch (pk) {
+    case 0:
+      for (int c = 0; c < cnt; c++) p[c] = r[c];
+      break;
+    case 1: {
+      int32_t a = p[-1];
+      for (int c = 0; c < cnt; c++) { a += r[c]; p[c] = a; }
+      break;
+    }
+    case 2: {
+      int32_t a = p[-1], b = p[-2];
+      for (int c = 0; c < cnt; c++) { int32_t v = r[c] + 2 * a - b; p[c] = v; b = a; a = v; }
+      break;
+    }
+    case 3: {
+      int32_t a = p[-1], b = p[-2], d = p[-3];
+      for (int c = 0; c < cnt; c++) { int32_t v = r[c] + 3 * (a - b) + d; p[c] = v; d = b; b = a; a = v; }
+      break;
+    }
+    case 4: {
+      int32_t a = p[-1], b = p[-2], d = p[-3], e = p[-4];
+      for (int c = 0; c < cnt; c++) { int32_t v = r[c] + 4 * (a + d) - 6 * b - e; p[c] = v; e = d; d = b; b = a; a = v; }
+      break;
+    }
+    case 5: {
+      int32_t co[32];
+      const int order = pOrder, shift = pShift;
+      for (int j = 0; j < order; j++) co[j] = pCo[j];
+      for (int c = 0; c < cnt; c++) {
+        int32_t s = 0;
+        const int32_t* h = p + c - 1;
+        for (int j = 0; j < order; j++) s += co[j] * h[-j];
+        p[c] = r[c] + (s >> shift);
+      }
+      break;
+    }
+    default: {
+      int32_t co[32];
+      const int order = pOrder, shift = pShift;
+      for (int j = 0; j < order; j++) co[j] = pCo[j];
+      for (int c = 0; c < cnt; c++) {
+        int64_t s = 0;
+        const int32_t* h = p + c - 1;
+        for (int j = 0; j < order; j++) s += (int64_t)co[j] * h[-j];
+        p[c] = r[c] + (int32_t)(s >> shift);
+      }
+      break;
+    }
+  }
 }
 
 bool Decoder::subframe(int32_t* x, int n, int bps) {
@@ -315,14 +393,8 @@ bool Decoder::subframe(int32_t* x, int n, int bps) {
     int order = type - 8;
     if (order > n) return false;
     for (int i = 0; i < order; i++) x[i] = getS(bps);
+    pk = (uint8_t)order;               // step116: 足すのは residual の中(applyPred)
     if (!residual(x, n, order)) return false;
-    switch (order) {
-      case 1: for (int i = 1; i < n; i++) x[i] += x[i - 1]; break;
-      case 2: for (int i = 2; i < n; i++) x[i] += 2 * x[i - 1] - x[i - 2]; break;
-      case 3: for (int i = 3; i < n; i++) x[i] += 3 * (x[i - 1] - x[i - 2]) + x[i - 3]; break;
-      case 4: for (int i = 4; i < n; i++) x[i] += 4 * (x[i - 1] + x[i - 3]) - 6 * x[i - 2] - x[i - 4]; break;
-      default: break;
-    }
   } else if (type >= 32) {
     int order = (type & 31) + 1;
     if (order > n) return false;
@@ -333,23 +405,13 @@ bool Decoder::subframe(int32_t* x, int n, int bps) {
     if (shift < 0) return false;
     int32_t co[32];
     for (int i = 0; i < order; i++) co[i] = getS(prec);
-    if (!residual(x, n, order)) return false;
     int ordBits = 32 - __builtin_clz((uint32_t)order);
-    if (bps + prec + ordBits <= 32) {  // 32 ビットで足りる(16bit の曲はほとんどこちら)
-      for (int i = order; i < n; i++) {
-        int32_t s = 0;
-        const int32_t* h = x + i - 1;
-        for (int j = 0; j < order; j++) s += co[j] * h[-j];
-        x[i] += s >> shift;
-      }
-    } else {
-      for (int i = order; i < n; i++) {
-        int64_t s = 0;
-        const int32_t* h = x + i - 1;
-        for (int j = 0; j < order; j++) s += (int64_t)co[j] * h[-j];
-        x[i] += (int32_t)(s >> shift);
-      }
-    }
+    // 32 ビットで足りる(16bit の曲はほとんどこちら)なら 5、足りなければ 64 ビットで 6。足すのは residual の中(applyPred)
+    pk = bps + prec + ordBits <= 32 ? 5 : 6;
+    pOrder = (uint8_t)order;
+    pShift = (int8_t)shift;
+    for (int i = 0; i < order; i++) pCo[i] = co[i];
+    if (!residual(x, n, order)) return false;
   } else {
     return false;
   }
@@ -378,8 +440,15 @@ bool Decoder::decodeFrame() {
       a[i] = (m + s) >> 1;
       b[i] = (m - s) >> 1;
     }
+  } else if (hChan < MAX_CH) {         // step164: 3〜8ch は、どのチャンネルもそのまま入っている
+    for (int c = 0; c <= hChan; c++) {
+      noPred = skipCh >> c & 1;
+      bool ok = subframe(chBuf[c], n, bps);
+      noPred = false;
+      if (!ok) return false;
+    }
   } else {
-    return false;                      // 3 チャンネル以上
+    return false;
   }
   align();
   getU(16);                            // CRC-16(確かめは MD5 の試験でする)
