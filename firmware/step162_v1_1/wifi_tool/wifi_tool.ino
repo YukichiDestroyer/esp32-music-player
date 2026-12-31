@@ -17,6 +17,9 @@
 #include <Wire.h>
 #include <Preferences.h>
 #include <Update.h>
+#include <HTTPClient.h>                  // step159
+#include <NetworkClientSecure.h>
+#include "mbedtls/sha256.h"
 #include <vector>
 #include "esp_ota_ops.h"
 #include "esp_mac.h"
@@ -30,7 +33,7 @@
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 
-const char* TOOL_VERSION = "wifi_tool_v1.0";
+const char* TOOL_VERSION = "wifi_tool_v1.1";
 bool swapMB = false;                             // step138: 戻る・メニューの入れ替え(NVS "settings" "bswp")
 const char* HOME_NAME    = "esp32-player";      // 家の Wi-Fi では http://esp32-player.local
 const char* WEB_USER     = "player";            // 家の Wi-Fi でページを開くときの名前(パスワードは本体の Wi-Fi と同じ)
@@ -348,6 +351,8 @@ bool     upBusy      = false;
 String   fwErr;
 bool     fwBusy      = false;
 size_t   fwBytes     = 0;
+bool     netBusy     = false;          // step159: インターネットから更新している途中
+bool     netFlash    = false;          // step159: 音楽のプログラムの場所に書いている途中(電源を切らせない)
 // step53: 家の Wi-Fi
 bool     homeMode    = false;          // 家の Wi-Fi につないでいる(本体の Wi-Fi は出していない)
 String   homeSsid, homePw;             // 覚えている家の Wi-Fi
@@ -381,7 +386,7 @@ void wifiTouch() { wifiLastAct = millis(); }
 // 終わる: 音楽のプログラムで起きるようにして再起動する。戻せなければ知らせて続ける
 void wifiQuit(const char* why) {
   Serial.printf("[Wi-Fi] 終わります: %s\n", why);
-  if (upBusy || fwBusy) { Serial.println("[Wi-Fi] 受け取っている途中なので、終わりません"); return; }
+  if (upBusy || fwBusy || netBusy) { Serial.println("[Wi-Fi] 受け取っている途中なので、終わりません"); return; }
   esp_err_t e = bootMusic();
   if (e != ESP_OK) {
     musicBroken = true;
@@ -752,12 +757,12 @@ const SetKey SET_KEYS[] = {
   { "btw", 1, 2 },   // step146: 有線のとき BT(BTW_NAMES: 今まで通り・探さない)
 };
 const int SET_KEY_COUNT = sizeof(SET_KEYS) / sizeof(SET_KEYS[0]);
-const int FK_SLOTS = 6, FG_COUNT = 3, PD_SLOTS = 8, FA_COUNT = 25;   // step80: 「BPM を決める」(24)
-const int FK_CHOICES = FG_COUNT + FA_COUNT;         // 0 = なし、1〜3 = プルダウン、4〜27 = 1つの操作
+const int FK_SLOTS = 6, FG_COUNT = 3, PD_SLOTS = 8, FA_COUNT = 26;   // step80: 「BPM を決める」(24)、step158: 「お気に入り」(25)
+const int FK_CHOICES = FG_COUNT + FA_COUNT;         // 0 = なし、1〜3 = プルダウン、4〜28 = 1つの操作
 const uint8_t FK_DEF[FK_SLOTS] = { 1, 4, 2, 13, 3, 20 };
 const uint8_t PD_DEF[FG_COUNT][PD_SLOTS] = {
   { 1, 2, 3, 4, 5, 6, 18, 21 },
-  { 7, 8, 9, 10, 15, 24, 0, 0 },   // step80: BPM を決める
+  { 7, 8, 9, 10, 15, 24, 25, 0 },   // step80: BPM を決める、step158: お気に入り
   { 11, 12, 13, 14, 16, 17, 22, 23 },
 };
 // "resume" の中の音の設定(loadResume と同じ)
@@ -933,7 +938,7 @@ bool plPathOk(const String& p) {
 }
 
 // ---------------- step67: ファイル・フォルダの名前を変える・動かす ----------------
-const char* const MV_LOCKED[] = { "/wifitool.bin", "/update.bin", "/.catalog", "/.player", "/System Volume Information" };
+const char* const MV_LOCKED[] = { "/wifitool.bin", "/wifitool.old", "/update.bin", "/.catalog", "/.player", "/System Volume Information" };
 const char* const MV_SIDE[]   = { ".lrc", ".srt", ".jpg", ".jpeg", ".osu" };   // 曲と同じ名前なら一緒に動かす
 const char* const BM_FILE_W   = "/.player/bookmarks.txt";                      // 音楽のプログラムの BM_FILE と同じ
 const char* const BM_TMP_W    = "/.player/bookmarks.txt.tmp";
@@ -1090,6 +1095,499 @@ int mvFixBookmarks(const String& from, const String& to) {
   return n;
 }
 
+// step160: 聞いた曲の記録と、その一覧の場所を直す。行は「回数 タブ 場所」か、場所だけ(m3u8)。大きいことがあるのでまとめて読み書きする(PSRAM)
+const char* const PLAYED_W[] = { "/.player/played.txt", "/.player/最近聞いた曲.m3u8", "/.player/よく聞く曲.m3u8" };   // 音楽のプログラムの HIST_xxx と同じ
+int mvFixPlayed(const String& from, const String& to) {
+  int total = 0;
+  for (const char* file : PLAYED_W) {
+    String tmp = String(file) + ".tmp";
+    if (!SD.exists(file)) {
+      if (!SD.exists(tmp)) continue;
+      SD.rename(tmp, file);
+    }
+    File in = SD.open(file);
+    if (!in) { total = -1; continue; }
+    size_t size = in.size();
+    char* buf = size <= 2 * 1024 * 1024 ? (char*)heap_caps_malloc(size + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : nullptr;
+    size_t got = 0;
+    while (buf && got < size) { int n = in.read((uint8_t*)buf + got, size - got); if (n <= 0) break; got += n; }
+    in.close();
+    if (!buf || got != size) { free(buf); total = -1; continue; }
+    buf[size] = 0;
+    // 当たる行の数を先に数える(ふつうは 0 なので、書かずに終わる)
+    auto pathOf = [&](char* p) { char* t = strchr(p, '\t'); return t ? t + 1 : p; };
+    auto hit = [&](const char* p) { return strncasecmp(p, from.c_str(), from.length()) == 0 && (p[from.length()] == 0 || p[from.length()] == '/'); };
+    int n = 0;
+    File o;
+    bool ok = true;
+    for (int pass = 0; pass < 2 && ok; pass++) {
+      if (pass == 1) {
+        if (!n) break;
+        SD.remove(tmp);
+        o = SD.open(tmp, FILE_WRITE);
+        if (!o) { ok = false; break; }
+      }
+      String out;
+      out.reserve(9000);
+      for (char* p = buf; p < buf + size && ok;) {
+        char* e = (char*)memchr(p, pass ? 0 : '\n', buf + size - p);   // 1回目に改行を 0 に変えてある
+        if (e) *e = 0; else e = buf + size;
+        char* q = pathOf(p);
+        bool h = hit(q);
+        if (pass == 0) n += h;
+        else {
+          if (h) { char c = *q; *q = 0; out += p; *q = c; out += to; out += q + from.length(); }
+          else out += p;
+          out += '\n';
+          if (out.length() > 8000) { ok = o.write((const uint8_t*)out.c_str(), out.length()) == out.length(); out = ""; }
+        }
+        p = e + 1;
+      }
+      if (pass == 1 && ok && out.length()) ok = o.write((const uint8_t*)out.c_str(), out.length()) == out.length();
+    }
+    if (o) o.close();
+    free(buf);
+    if (!n) continue;
+    if (ok) { SD.remove(file); ok = SD.rename(tmp, file); }
+    else SD.remove(tmp);
+    if (!ok) total = -1;
+    else if (total >= 0 && file == PLAYED_W[0]) total += n;
+  }
+  return total;
+}
+
+// ---------------- step159: インターネットから更新 ----------------
+extern const uint8_t netCrtStart[] asm("_binary_x509_crt_bundle_start");   // IDF に入っている証明書の一覧
+extern const uint8_t netCrtEnd[]   asm("_binary_x509_crt_bundle_end");
+const char* const NET_API      = "https://api.github.com/repos/YukichiDestroyer/esp32-music-player/releases/latest";
+const char* const NET_DL       = "https://github.com/YukichiDestroyer/esp32-music-player/releases/download/";   // ここから始まる場所だけ取りに行く
+const char* const NET_TOOL     = "/wifitool.bin";
+const char* const NET_TOOL_OLD = "/wifitool.old";       // 音楽のプログラムの WIFI_TOOL_OLD と同じ
+const char* const NET_FILE[2]  = { "/.player/net_music.bin", "/.player/net_tool.bin" };
+const char* const NET_WHAT[2]  = { "音楽のプログラム", "Wi-Fi ツール" };
+const size_t   NET_JSON_MAX = 256 * 1024;       // Releases の返事(説明の文も入っている)
+const size_t   NET_BUF      = 32 * 1024;
+const uint32_t NET_STALL_MS = 20000;            // 何も届かなければやめる
+enum { NET_IDLE = 0, NET_CHECK, NET_READY, NET_GET, NET_VERIFY, NET_WRITE, NET_DONE, NET_FAIL };   // ページの表と同じ番号
+
+int      netSt = NET_IDLE;
+String   netErr, netNote, netTag;
+String   netUrl[2], netSha[2];
+uint32_t netSize[2] = { 0, 0 };
+int      netIdx = 0;                    // 0 = 音楽、1 = Wi-Fi ツール
+bool     netOld = false;                // 前に保存したファイルを確かめている(違えば取り直す)
+uint32_t netPos = 0, netDataAt = 0, netT0 = 0, netShownAt = 0;
+size_t   netFill = 0;
+uint8_t* netBuf = nullptr;
+File     netF;
+NetworkClientSecure* netTls = nullptr;
+HTTPClient* netHttp = nullptr;
+mbedtls_sha256_context netShaCtx;
+bool     netShaOn = false;
+
+// JSON を読むための小さな道具(文字列の中の " は必ず \" なので、ここで見分ける)
+const char* jsWs(const char* p) { while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++; return p; }
+const char* jsStrEnd(const char* p) {    // p は始まりの "。終わりの " の次を返す
+  for (p++; *p; p++) {
+    if (*p == '\\') { if (!p[1]) return nullptr; p++; }
+    else if (*p == '"') return p + 1;
+  }
+  return nullptr;
+}
+const char* jsSkip(const char* p) {      // 値を 1つ飛ばす
+  p = jsWs(p);
+  if (*p == '"') return jsStrEnd(p);
+  if (*p == '{' || *p == '[') {
+    int depth = 0;
+    while (*p) {
+      if (*p == '"') { p = jsStrEnd(p); if (!p) return nullptr; continue; }
+      if (*p == '{' || *p == '[') depth++;
+      else if (*p == '}' || *p == ']') { if (--depth == 0) return p + 1; }
+      p++;
+    }
+    return nullptr;
+  }
+  const char* s = p;
+  while (*p && !strchr(",]} \r\n\t", *p)) p++;
+  return p > s ? p : nullptr;
+}
+const char* jsGet(const char* obj, const char* key) {   // { } の中の key の値の始まり
+  if (!obj) return nullptr;
+  const char* p = jsWs(obj);
+  if (*p != '{') return nullptr;
+  p = jsWs(p + 1);
+  size_t kl = strlen(key);
+  while (*p == '"') {
+    const char* ks = p + 1;
+    const char* ke = jsStrEnd(p);
+    if (!ke) return nullptr;
+    p = jsWs(ke);
+    if (*p != ':') return nullptr;
+    p = jsWs(p + 1);
+    if ((size_t)(ke - 1 - ks) == kl && memcmp(ks, key, kl) == 0) return p;
+    p = jsSkip(p);
+    if (!p) return nullptr;
+    p = jsWs(p);
+    if (*p != ',') return nullptr;
+    p = jsWs(p + 1);
+  }
+  return nullptr;
+}
+String jsText(const char* v) {           // 文字列の中身。\/ のほかの \ があれば空(名前・場所には無いはず)
+  String o;
+  if (!v || *v != '"') return o;
+  for (const char* p = v + 1; *p && *p != '"'; p++) {
+    if (*p == '\\') { if (p[1] != '/') return String(); p++; }
+    o += *p;
+    if (o.length() > 400) return String();
+  }
+  return o;
+}
+
+void netClose() {
+  if (netHttp) { netHttp->end(); delete netHttp; netHttp = nullptr; }
+  if (netTls) { netTls->stop(); delete netTls; netTls = nullptr; }
+}
+
+void netFail(const String& why) {
+  netClose();
+  if (netF) netF.close();
+  if (netShaOn) { mbedtls_sha256_free(&netShaCtx); netShaOn = false; }
+  if (netFlash) { Update.abort(); netFlash = false; musicBroken = true; }   // 書いている途中: 保存したファイルは残っているので、もう一度「更新する」で直せる
+  netBusy = false;
+  netErr = why;
+  netSt = NET_FAIL;
+  Serial.printf("[更新] 失敗: %s\n", why.c_str());
+  wifiSetMsg("更新の失敗: " + why);
+}
+
+// 1か所につないで返事の番号をもらう。別の場所へ回されたら(30x)、その場所を next に入れる。だめなら netErr
+int netOpenOne(const String& url, bool api, String& next) {
+  netClose();
+  netTls = new NetworkClientSecure();
+  netHttp = new HTTPClient();
+  netTls->setCACertBundle(netCrtStart, netCrtEnd - netCrtStart);
+  netTls->setHandshakeTimeout(20);
+  netHttp->setReuse(false);
+  netHttp->setConnectTimeout(10000);
+  netHttp->setTimeout(15000);
+  netHttp->setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);   // 任せると、つなぎ直すときに証明書の一覧が消える(ssl_client.cpp の stop_ssl_socket)
+  netHttp->useHTTP10(api);               // 返事を細切れ(chunked)にさせない
+  if (!netHttp->begin(*netTls, url)) { netErr = "場所が読めません"; return 0; }
+  if (api) netHttp->addHeader("Accept", "application/vnd.github+json");
+  uint32_t t0 = millis();
+  int code = netHttp->GET();
+  Serial.printf("[更新] 返事 %d(%lu ms) 大きさ %d  内蔵RAMの空き %u 最小 %u\n", code, (unsigned long)(millis() - t0), netHttp->getSize(),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+  if (code == 200) return code;
+  if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+    next = netHttp->getLocation();
+    if (next.startsWith("https://")) return code;
+    netErr = "GitHub の返事が違います(回された先が https ではない)";
+    return 0;
+  }
+  if (code < 0) {
+    char b[100] = "";
+    int e = netTls->lastError(b, sizeof(b));
+    Serial.printf("[更新] つながらない: %s / TLS %d %s\n", HTTPClient::errorToString(code).c_str(), e, b);
+    netErr = "GitHub につながりません(インターネットにつながっているか確かめてください)";
+  } else if (code == 403 || code == 429) netErr = "GitHub に続けて聞きすぎました。1時間ほど待ってください";
+  else if (code == 404) netErr = "公開版が見つかりません";
+  else netErr = "GitHub の返事が違います(" + String(code) + ")";
+  return 0;
+}
+
+// つないで 200 をもらうまで。GitHub のファイルは別の場所へ回されるので、1回ごとに新しくつないで、証明書も毎回確かめる
+bool netOpen(const char* url, bool api) {
+  String at = url;
+  for (int i = 0; i < 5; i++) {
+    String next;
+    int code = netOpenOne(at, api, next);
+    if (code == 200) return true;
+    if (!code) return false;
+    int e = next.indexOf('/', 8);
+    Serial.printf("[更新] 回された先: %s\n", (e > 0 ? next.substring(0, e) : next).c_str());
+    at = next;
+  }
+  netErr = "GitHub の返事が違います(何度も回される)";
+  return false;
+}
+
+// Releases の返事から、版と 2つのファイルの場所・大きさ・SHA-256 を取り出す
+bool netParse(const char* js) {
+  String tag = jsText(jsGet(js, "tag_name"));
+  if (!tag.length() || tag.length() > 24) { netErr = "公開版の名前が読めません"; return false; }
+  for (char c : tag) if (!isalnum((unsigned char)c) && c != '.' && c != '-' && c != '_') { netErr = "公開版の名前が読めません"; return false; }
+  const char* p = jsGet(js, "assets");
+  if (!p || *p != '[') { netErr = "公開版のファイルの一覧が読めません"; return false; }
+  const esp_partition_t* part = esp_ota_get_next_update_partition(NULL);
+  p = jsWs(p + 1);
+  while (*p == '{') {
+    String name = jsText(jsGet(p, "name"));
+    int i = name == "wifitool.bin" ? 1 : name.startsWith("esp32-music-player") && name.endsWith(".bin") ? 0 : -1;
+    if (i >= 0) {
+      String url = jsText(jsGet(p, "browser_download_url")), dg = jsText(jsGet(p, "digest"));
+      const char* sz = jsGet(p, "size");
+      uint32_t size = sz ? strtoul(sz, nullptr, 10) : 0;
+      dg.toLowerCase();
+      bool ok = url.startsWith(NET_DL) && dg.startsWith("sha256:") && dg.length() == 7 + 64 && size > 100000 && part && size <= part->size;
+      if (!ok || netUrl[i].length()) { netErr = "公開版の「" + name + "」の情報が合いません"; return false; }
+      netUrl[i] = url;
+      netSha[i] = dg.substring(7);
+      netSize[i] = size;
+    }
+    p = jsSkip(p);
+    if (!p) { netErr = "公開版の一覧が途中で切れています"; return false; }
+    p = jsWs(p);
+    if (*p != ',') break;
+    p = jsWs(p + 1);
+  }
+  for (int i = 0; i < 2; i++) if (!netUrl[i].length()) { netErr = String("公開版に ") + NET_WHAT[i] + " がありません"; return false; }
+  netTag = tag;
+  return true;
+}
+
+// 最新版を確認(つないで読み終わるまで数秒 loop を止める)
+void netCheck() {
+  netTag = netErr = netNote = "";
+  for (int i = 0; i < 2; i++) { netUrl[i] = netSha[i] = ""; netSize[i] = 0; }
+  bool ok = netOpen(NET_API, true);
+  if (ok) {
+    char* js = (char*)heap_caps_malloc(NET_JSON_MAX + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!js) { netErr = "メモリが足りません"; ok = false; }
+    size_t n = 0;
+    int want = netHttp->getSize();
+    uint32_t last = millis();
+    while (ok) {
+      if (want >= 0 && n >= (size_t)want) break;
+      int av = netTls->available();
+      if (av > 0) {
+        if (n >= NET_JSON_MAX) { netErr = "GitHub の返事が大きすぎます"; ok = false; break; }
+        size_t c = (size_t)av < NET_JSON_MAX - n ? (size_t)av : NET_JSON_MAX - n;
+        int r = netTls->read((uint8_t*)js + n, c);
+        if (r > 0) { n += r; last = millis(); }
+      } else if (!netTls->connected()) {
+        if (want >= 0) { netErr = "途中で切れました"; ok = false; }
+        break;
+      } else delay(5);
+      if (millis() - last > NET_STALL_MS) { netErr = "返事が途中で止まりました"; ok = false; }
+    }
+    if (ok) { js[n] = 0; ok = netParse(js); }
+    if (js) free(js);
+  }
+  netClose();
+  wifiTouch();
+  netSt = ok ? NET_READY : NET_FAIL;
+  if (ok) {
+    Serial.printf("[更新] 公開版 %s: 音楽 %u バイト・Wi-Fi ツール %u バイト。今は %s・%s\n", netTag.c_str(), (unsigned)netSize[0], (unsigned)netSize[1],
+                  musicVersion().c_str(), TOOL_VERSION);
+    wifiSetMsg("公開されている版: " + netTag);
+  } else {
+    Serial.printf("[更新] 確認できません: %s\n", netErr.c_str());
+    wifiSetMsg("最新版を確認できませんでした");
+  }
+}
+
+String netNoHome() {
+  if (!homeMode) return "家の Wi-Fi につないだときだけ使えます";
+  if (WiFi.status() != WL_CONNECTED) return "家の Wi-Fi が切れています";
+  return "";
+}
+
+String netAskCheck() {
+  String e = netNoHome();
+  if (e.length()) return e;
+  if (netBusy || netSt == NET_CHECK || netSt == NET_DONE) return "更新の途中です";
+  netSt = NET_CHECK;                     // つなぐのは loop の netStep(先にページへ返事をする)
+  wifiSetMsg("最新版を確認しています");
+  return "";
+}
+
+void netVerifyBegin();
+
+// 更新を始める。断るときは理由を返す
+String netStart(const String& tag) {
+  String e = netNoHome();
+  if (e.length()) return e;
+  if (!sdOk) return "SD カードが読めません";
+  if (upBusy || fwBusy || netBusy || netSt == NET_CHECK || netSt == NET_DONE) return "ほかの作業の途中です";
+  if (!netTag.length() || tag != netTag) return "先に「最新版を確認」を押してください";
+  if (batteryPresent() && !usbPowered() && batPct < FW_MIN_BAT) return "電池が少ないので更新しません(30% から)";
+  if (!netBuf) netBuf = (uint8_t*)heap_caps_malloc(NET_BUF, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!netBuf) return "メモリが足りません";
+  if (!SD.exists("/.player") && !SD.mkdir("/.player")) return "SD に書けません";
+  netErr = netNote = "";
+  netBusy = true;
+  netIdx = 0;
+  netT0 = millis();
+  Serial.printf("[更新] %s への更新を始めます(今は %s)\n", netTag.c_str(), musicVersion().c_str());
+  netVerifyBegin();
+  return "";
+}
+
+void netGetBegin() {
+  netSt = NET_GET;
+  netPos = 0;
+  netFill = 0;
+  wifiSetMsg(String(NET_WHAT[netIdx]) + "を取りに行っています");
+  wifiDrawStatus();
+  if (!netOpen(netUrl[netIdx].c_str(), false)) { netFail(netErr); return; }
+  if (netHttp->getSize() >= 0 && (uint32_t)netHttp->getSize() != netSize[netIdx]) { netFail("ファイルの大きさが違います"); return; }
+  SD.remove(NET_FILE[netIdx]);
+  netF = SD.open(NET_FILE[netIdx], FILE_WRITE);
+  if (!netF) { netFail("SD に書けません"); return; }
+  netDataAt = millis();
+}
+
+// 保存したファイルを確かめ始める。無い・大きさが違うなら取りに行く
+void netVerifyBegin() {
+  netOld = netSt != NET_GET;             // 今取ったものではない(前の残り)
+  uint32_t size = 0;
+  if (SD.exists(NET_FILE[netIdx])) {
+    netF = SD.open(NET_FILE[netIdx]);
+    if (netF) size = netF.size();
+  }
+  if (size != netSize[netIdx]) {
+    if (netF) netF.close();
+    if (netOld) netGetBegin();
+    else netFail("SD に正しく書けませんでした(空きを確かめてください)");
+    return;
+  }
+  netSt = NET_VERIFY;
+  netPos = 0;
+  mbedtls_sha256_init(&netShaCtx);
+  mbedtls_sha256_starts(&netShaCtx, 0);
+  netShaOn = true;
+  wifiSetMsg(String(NET_WHAT[netIdx]) + "を確かめています");
+}
+
+void netWriteBegin() {
+  netF = SD.open(NET_FILE[0]);
+  if (!netF || netF.size() != netSize[0]) { netFail("保存したファイルが読めません"); return; }
+  if (!Update.begin(netSize[0], U_FLASH)) { netFail(String("始められません: ") + Update.errorString()); return; }
+  netFlash = true;                       // ここから先で止まると、音楽のプログラムは書き直しが要る
+  netSt = NET_WRITE;
+  netPos = 0;
+  wifiSetMsg("書いています。電源を切らないで");
+}
+
+// wifitool.bin を入れ替える。だめでも音楽のプログラムは新しくなっているので、知らせて終わる
+void netSwapTool() {
+  bool had = SD.exists(NET_TOOL);
+  SD.remove(NET_TOOL_OLD);
+  bool ok = !had || SD.rename(NET_TOOL, NET_TOOL_OLD);
+  if (ok && !SD.rename(NET_FILE[1], NET_TOOL)) {
+    ok = false;
+    if (had) SD.rename(NET_TOOL_OLD, NET_TOOL);
+  }
+  if (ok) { SD.remove(NET_TOOL_OLD); SD.remove(NET_FILE[0]); }
+  else netNote = "音楽のプログラムは更新しましたが、SD の wifitool.bin を入れ替えられませんでした。PC で入れ替えてください";
+  Serial.printf("[更新] wifitool.bin の入れ替え: %s\n", ok ? "OK" : "できません");
+}
+
+void netShow(const char* what) {
+  if (millis() - netShownAt < 1000) return;
+  netShownAt = millis();
+  wifiSetMsg(String(what) + " " + String((unsigned)((uint64_t)netPos * 100 / netSize[netSt == NET_WRITE ? 0 : netIdx])) + "%");
+}
+
+// loop から毎回。1回は短く(ページの返事・ボタンを待たせない)
+void netStep() {
+  if (netSt == NET_CHECK) { wifiDrawStatus(); netCheck(); return; }
+  if (!netBusy) return;
+  wifiTouch();
+  if (netSt == NET_GET) {
+    uint32_t t0 = millis(), size = netSize[netIdx];
+    while (netPos < size && millis() - t0 < 40) {
+      int av = netTls->available();
+      if (av <= 0) {
+        if (!netTls->connected()) { netFail("途中で切れました。もう一度「更新する」を押してください"); return; }
+        if (millis() - netDataAt > NET_STALL_MS) { netFail("通信が止まりました。もう一度「更新する」を押してください"); return; }
+        break;
+      }
+      size_t c = NET_BUF - netFill;
+      if (c > (size_t)av) c = av;
+      if (c > size - netPos) c = size - netPos;
+      int r = netTls->read(netBuf + netFill, c);
+      if (r <= 0) break;
+      netFill += r;
+      netPos += r;
+      netDataAt = millis();
+      if (netFill == NET_BUF || netPos == size) {
+        if (netF.write(netBuf, netFill) != netFill) { netFail("SD に書けません(いっぱい?)"); return; }
+        netFill = 0;
+      }
+    }
+    netShow(netIdx ? "Wi-Fi ツールを受け取り中" : "音楽のプログラムを受け取り中");
+    if (netPos < size) return;
+    netF.close();
+    netClose();
+    Serial.printf("[更新] %s: %u バイトを SD に保存しました(始めてから %lu ms)\n", NET_WHAT[netIdx], (unsigned)size, (unsigned long)(millis() - netT0));
+    netVerifyBegin();
+    return;
+  }
+  if (netSt == NET_VERIFY || netSt == NET_WRITE) {
+    uint32_t size = netSize[netSt == NET_WRITE ? 0 : netIdx];
+    size_t want = size - netPos < NET_BUF ? size - netPos : NET_BUF;
+    int n = netF.read(netBuf, want);
+    if (n != (int)want) { netFail("SD が読めません"); return; }
+    if (netSt == NET_WRITE) {
+      if (Update.write(netBuf, n) != (size_t)n) { netFail(String("書けません: ") + Update.errorString()); return; }
+      netPos += n;
+      netShow("書いています");
+      if (netPos < size) return;
+      netF.close();
+      if (!Update.end()) { netFail(String("確かめられません: ") + Update.errorString()); return; }
+      netFlash = false;
+      musicBroken = false;
+      netSwapTool();
+      netBusy = false;
+      netSt = NET_DONE;
+      Serial.printf("[更新] 終わりました(全部で %lu ms)。再起動します\n", (unsigned long)(millis() - netT0));
+      wifiSetMsg("更新しました。再起動します");
+      wifiQuitAt = millis() + (netNote.length() ? 10000 : 4000);   // ページが結果を聞きに来るのを待つ
+      wifiQuitWhy = "ソフトを更新しました";
+      return;
+    }
+    if (netPos == 0) {                   // 頭の印(0xE9 と、32バイト目のプログラムの説明)
+      esp_app_desc_t d;
+      memcpy(&d, netBuf + 32, sizeof(d));
+      if (netBuf[0] != 0xE9 || d.magic_word != ESP_APP_DESC_MAGIC_WORD) { netF.close(); SD.remove(NET_FILE[netIdx]); netFail("プログラムではありません"); return; }
+    }
+    mbedtls_sha256_update(&netShaCtx, netBuf, n);
+    netPos += n;
+    netShow("確かめています");
+    if (netPos < size) return;
+    uint8_t h[32];
+    char hex[65];
+    mbedtls_sha256_finish(&netShaCtx, h);
+    mbedtls_sha256_free(&netShaCtx);
+    netShaOn = false;
+    netF.close();
+    for (int i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", h[i]);
+    bool ok = netSha[netIdx] == hex;
+    Serial.printf("[更新] %s の SHA-256: %s%s\n", NET_WHAT[netIdx], ok ? "合っている" : "違う", netOld ? "(前に保存したもの)" : "");
+    if (!ok) {
+      SD.remove(NET_FILE[netIdx]);
+      if (netOld) netGetBegin();         // 前の版の残りなど
+      else netFail("受け取ったファイルが壊れています。もう一度「更新する」を押してください");
+      return;
+    }
+    if (netIdx == 0) { netIdx = 1; netVerifyBegin(); }
+    else netWriteBegin();
+  }
+}
+
+String netJson() {
+  char b[200];
+  uint32_t size = netSize[netSt == NET_WRITE ? 0 : netIdx];
+  int pct = netBusy && size ? (int)((uint64_t)netPos * 100 / size) : 0;
+  snprintf(b, sizeof(b), "{\"st\":%d,\"home\":%d,\"broken\":%d,\"i\":%d,\"pct\":%d,\"size\":%lu,", netSt, netNoHome().length() ? 0 : 1, musicBroken ? 1 : 0,
+           netIdx, pct, (unsigned long)(netSize[0] + netSize[1]));
+  return String(b) + "\"tag\":\"" + netTag + "\",\"cur\":\"" + jsonEsc(musicVersion().c_str()) + "\",\"err\":\"" + jsonEsc(netErr.c_str()) +
+         "\",\"note\":\"" + jsonEsc(netNote.c_str()) + "\"}";
+}
+
 void wifiRoutes() {
   web->on("/", HTTP_GET, []() {
     if (!auth()) return;
@@ -1208,7 +1706,7 @@ void wifiRoutes() {
       tagLen = 0;
       if (!authUpload()) { tagErr = "名前とパスワードが違います"; return; }
       if (!sdOk) { tagErr = "SD カードが読めません"; return; }
-      if (upBusy || fwBusy) { tagErr = "ほかの作業の途中です"; return; }
+      if (upBusy || fwBusy || netBusy) { tagErr = "ほかの作業の途中です"; return; }
       tagPath = web->arg("path");
       tagOff  = strtoul(web->arg("off").c_str(), nullptr, 10);
       tagOld  = strtoul(web->arg("old").c_str(), nullptr, 10);
@@ -1259,7 +1757,7 @@ void wifiRoutes() {
     f.close();
     if (dir && web->arg("all") == "1") {   // step69: 中身ごと
       if (mvLocked(p)) { web->send(403, "text/plain", "本体が使うフォルダなので消せません"); return; }
-      if (upBusy || fwBusy) { web->send(409, "text/plain", "ほかの作業の途中です"); return; }
+      if (upBusy || fwBusy || netBusy) { web->send(409, "text/plain", "ほかの作業の途中です"); return; }
       uint32_t nf = 0, nd = 0;
       String err;
       bool ok = rmTree(p, nf, nd, err);
@@ -1309,7 +1807,7 @@ void wifiRoutes() {
     if (!auth()) return;
     wifiTouch();
     if (!needSd()) return;
-    if (upBusy || fwBusy) { web->send(409, "text/plain", "ほかの作業の途中です"); return; }
+    if (upBusy || fwBusy || netBusy) { web->send(409, "text/plain", "ほかの作業の途中です"); return; }
     String from = web->arg("from"), to = web->arg("to");
     while (from.length() > 1 && from.endsWith("/")) from.remove(from.length() - 1);
     while (to.length() > 1 && to.endsWith("/")) to.remove(to.length() - 1);
@@ -1350,6 +1848,8 @@ void wifiRoutes() {
     if (dir || mvIsAudio(from)) catDirty("*");   // step130
     bool res = mvFixResume(from, to);
     int bm = mvFixBookmarks(from, to);
+    int pl = mvFixPlayed(from, to);    // step160
+    if (pl) Serial.printf("[Wi-Fi] 聞いた曲の記録: %d 行直しました\n", pl);
     Serial.printf("[Wi-Fi] %s: %s → %s(一緒に %d 個、続きの再生 %s、しおり %d)\n", sameDir ? "名前を変える" : "動かす",
                   from.c_str(), to.c_str(), side, res ? "直した" : "そのまま", bm);
     wifiSetMsg((sameDir ? "名前を変えました " : "動かしました ") + base);
@@ -1360,6 +1860,7 @@ void wifiRoutes() {
   web->on("/api/exit", HTTP_POST, []() {
     if (!auth()) return;
     if (musicBroken) { web->send(500, "text/plain", "音楽のプログラムが壊れているので戻れません。先に更新してください"); return; }
+    if (netBusy) { web->send(409, "text/plain", "更新の途中です"); return; }   // step159
     web->send(200, "text/plain", "ok");
     wifiQuitAt = millis() + 500;
     wifiQuitWhy = "スマホから終わった";
@@ -1429,7 +1930,7 @@ void wifiRoutes() {
   // 覚えたあと、Wi-Fi ツールのまま起き直す(家の Wi-Fi で入り直す)
   web->on("/api/restart", HTTP_POST, []() {
     if (!auth()) return;
-    if (upBusy || fwBusy || homeTest) { web->send(409, "text/plain", "途中です"); return; }
+    if (upBusy || fwBusy || netBusy || homeTest) { web->send(409, "text/plain", "途中です"); return; }
     web->send(200, "text/plain", "ok");
     Serial.println("[Wi-Fi] Wi-Fi ツールのまま起き直します");
     delay(300);
@@ -1472,6 +1973,7 @@ void wifiRoutes() {
       upBytes = upFill = 0;
       if (!authUpload()) { upErr = "名前とパスワードが違います"; return; }
       if (!sdOk) { upErr = "SD カードが読めません"; return; }
+      if (netBusy) { upErr = "更新の途中です"; return; }   // step159
       String dir = web->arg("dir");
       String name = u.filename;
       int k = name.lastIndexOf('/');
@@ -1540,7 +2042,7 @@ void wifiRoutes() {
       upBytes = upFill = 0;
       if (!authUpload()) { upErr = "名前とパスワードが違います"; return; }
       if (!sdOk) { upErr = "SD カードが読めません"; return; }
-      if (upBusy) { upErr = "ほかのファイルを受け取っている途中です"; return; }
+      if (upBusy || netBusy) { upErr = "ほかのファイルを受け取っている途中です"; return; }
       plPath = web->arg("path");
       if (!plPathOk(plPath)) { upErr = "プレイリストの名前か場所が違います"; return; }
       String tmp = plPath + ".tmp";
@@ -1624,6 +2126,7 @@ void wifiRoutes() {
       fwBytes = 0;
       fwBusy = true;
       if (!authUpload()) fwErr = "名前とパスワードが違います";
+      else if (netBusy) fwErr = "インターネットから更新している途中です";   // step159
       else if (!esp_ota_get_next_update_partition(NULL)) fwErr = "区切り方が古いので更新できません";
       else if (batteryPresent() && !usbPowered() && batPct < FW_MIN_BAT) fwErr = "電池が少ないので更新しません";   // step134: USB なら気にしない
       else if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) fwErr = String("始められません: ") + Update.errorString();
@@ -1653,12 +2156,30 @@ void wifiRoutes() {
       Serial.printf("[Wi-Fi] ソフトを受け取り終わり: %u バイト %s\n", (unsigned)fwBytes, fwErr.length() ? fwErr.c_str() : "OK");
       wifiSetMsg(fwErr.length() ? "更新の失敗: " + fwErr : "更新しました。再起動します");
     } else if (u.status == UPLOAD_FILE_ABORTED) {
-      Update.abort();
+      if (!netBusy) Update.abort();   // step159: インターネットからの更新が使っていれば触らない
       fwBusy = false;
       if (fwBytes > 0) musicBroken = true;
       fwErr = "途中で切れました";
       wifiSetMsg("ソフトが途中で切れました");
     }
+  });
+  // step159: インターネットから更新
+  web->on("/api/net", HTTP_GET, []() {
+    if (!auth()) return;
+    wifiTouch();
+    web->send(200, "application/json", netJson());
+  });
+  web->on("/api/net/check", HTTP_POST, []() {
+    if (!auth()) return;
+    wifiTouch();
+    String e = netAskCheck();
+    web->send(e.length() ? 409 : 200, "text/plain", e.length() ? e : String("ok"));
+  });
+  web->on("/api/net/update", HTTP_POST, []() {   // tag は、ページで見て決めた版(その間に別の版を確かめていたら断る)
+    if (!auth()) return;
+    wifiTouch();
+    String e = netStart(web->arg("tag"));
+    web->send(e.length() ? 409 : 200, "text/plain", e.length() ? e : String("ok"));
   });
   web->onNotFound([]() { web->send(404, "text/plain", "ありません"); });
 }
@@ -1815,10 +2336,10 @@ void setup() {
   rtcToolLoad();                       // step135: 時計を読んで ESP32 の時計に入れる
 
   {
-    Preferences p;                     // step136: 液晶の高さ(音楽のプログラムと同じ NVS "fw" の "lcdh"、無ければ 320)
-    int h = 320;
-    if (p.begin("fw", true)) { h = p.getUShort("lcdh", 320); p.end(); }
-    lcdH = (h == 240 ? 240 : 320);
+    Preferences p;                     // step136: 液晶の高さ(音楽のプログラムと同じ NVS "fw" の "lcdh"、無ければ 240。step162 で 320 から変えた)
+    int h = 240;
+    if (p.begin("fw", true)) { h = p.getUShort("lcdh", 240); p.end(); }
+    lcdH = (h == 320 ? 320 : 240);
     lcd.setPanelH(lcdH);
   }
   lcd.init();
@@ -1846,6 +2367,7 @@ void setup() {
   SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
   sdOk = SD.begin(SD_CS, SPI, SD_SPI_HZ, "/sd", 4);
   Serial.printf("[Wi-Fi] SD: %s\n", sdOk ? "OK" : "読めません");
+  if (sdOk && !SD.exists(NET_TOOL) && SD.exists(NET_TOOL_OLD)) SD.rename(NET_TOOL_OLD, NET_TOOL);   // step159: 入れ替えの途中で切れていたら戻す
 
   WiFi.persistent(false);              // step53: Wi-Fi の名前・パスワードは自分で NVS "wifi" に覚える(ライブラリに覚えさせない)
   {
@@ -1922,10 +2444,14 @@ void loop() {
   bool any = evBack || evPower || evMenu;
   for (Button& b : btnOther) if (b.poll()) any = true;   // 全部読む
   if (any) wifiTouch();
-  if (evPower == EV_LONG) powerOff("電源ボタン");
+  if (evPower == EV_LONG) {
+    if (netFlash) wifiSetMsg("書いています。電源は切れません");   // step159
+    else powerOff("電源ボタン");
+  }
   if ((swapMB ? evMenu : evBack) == EV_SHORT) wifiQuit("戻るボタン");   // step138: 入れ替えならメニューの場所のボタン
   updateBattery();
   homeTestStep();
+  netStep();                           // step159
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\r') continue;
@@ -1934,6 +2460,9 @@ void loop() {
     serialLen = 0;
     for (char* q = serialLine; *q; q++) *q = (char)tolower((unsigned char)*q);
     if (strcmp(serialLine, "back") == 0 || strcmp(serialLine, "wifi off") == 0) wifiQuit("シリアル");
+    else if (strcmp(serialLine, "net check") == 0) { String e = netAskCheck(); Serial.printf("[更新] 確認: %s\n", e.length() ? e.c_str() : "始めます"); }   // step159
+    else if (strcmp(serialLine, "net update") == 0) { String e = netStart(netTag); Serial.printf("[更新] 更新: %s\n", e.length() ? e.c_str() : "始めます"); }
+    else if (strcmp(serialLine, "net") == 0) Serial.printf("[更新] %s\n", netJson().c_str());
     else if (strcmp(serialLine, "settings") == 0) Serial.printf("[Wi-Fi] 設定: %s\n", settingsJson().c_str());   // step54
     else Serial.printf("[Wi-Fi] %s / %s  つないでいる %d台  内蔵RAMの空き %u  電池 %d%%  音楽のプログラム %s%s(back か wifi off で終わる)\n",
                        homeMode ? homeSsid.c_str() : wifiSsid.c_str(), wifiIpText().c_str(), homeMode ? 1 : WiFi.softAPgetStationNum(),
@@ -1952,7 +2481,7 @@ void loop() {
                     (unsigned long)batMv);
   }
   if (wifiQuitAt && (int32_t)(millis() - wifiQuitAt) >= 0) { wifiQuitAt = 0; wifiQuit(wifiQuitWhy.c_str()); }
-  if (!musicBroken && !upBusy && !fwBusy && !homeTest && millis() - wifiLastAct > WIFI_IDLE_MS) wifiQuit("10分 何もしなかった");
+  if (!musicBroken && !upBusy && !fwBusy && !netBusy && !homeTest && millis() - wifiLastAct > WIFI_IDLE_MS) wifiQuit("10分 何もしなかった");
   wifiDrawStatus();
   delay(2);
 }

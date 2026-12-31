@@ -1,4 +1,6 @@
 // step51: Wi-Fi モードでスマホ・PC のブラウザに出すページ(1枚だけ。中の JavaScript が /api/... を呼ぶ)
+// step159: 「本体」に「インターネットから更新」を足した(/api/net)。netKind は今の版と公開版の比べ方
+// step158: 操作の表(FA)に「お気に入り」を足した
 // step149: 設定に jack(有線イヤホン)を足した(SETS・SDEF)
 // step142: 設定に als・alk(アラームで鳴らすもの・アラーム音)を足した(SETS・SDEF)
 // step141: 設定に alm・alh・alt・alv(アラーム)を足した(SETS・SDEF)
@@ -226,9 +228,17 @@ canvas{display:block;width:100%}
 </div>
 
 <div class="tab" id="t_dev" hidden>
-<h2>ソフトの更新</h2>
+<h2>インターネットから更新</h2>
 <div class="box">
-  <div class="sub">音楽のプログラムをビルドしてできる「〜.ino.bin」を選ぶ(.merged.bin・.bootloader.bin・.partitions.bin ではない方。例: esp32-music-player-v1.0.ino.bin。wifi_tool.ino.bin・wifitool.bin ではない)。送り終わると本体が再起動して、新しい音楽のプログラムで起きる。</div>
+  <div class="sub">GitHub で公開している版を確かめて、音楽のプログラムと Wi-Fi ツール(SD の wifitool.bin)を両方とも入れ替えます。ボタンを押すまで、何も始めません。曲・設定・プレイリストはそのままです。</div>
+  <div id="netmsg"></div>
+  <progress id="netprog" max="100" value="0" hidden></progress>
+  <div class="bar"><button id="netchk">最新版を確認</button><button id="netgo" class="main" hidden></button></div>
+</div>
+
+<h2>ファイルから更新</h2>
+<div class="box">
+  <div class="sub">音楽のプログラムをビルドしてできる「〜.ino.bin」を選ぶ(.merged.bin・.bootloader.bin・.partitions.bin ではない方。例: esp32-music-player-v1.1.ino.bin。wifi_tool.ino.bin・wifitool.bin ではない)。送り終わると本体が再起動して、新しい音楽のプログラムで起きる。</div>
   <div class="bar"><label class="btn">.bin を選んで更新<input type="file" id="fw" accept=".bin" hidden></label></div>
   <div id="fwmsg"></div>
   <progress id="fwprog" max="100" value="0" hidden></progress>
@@ -280,7 +290,7 @@ function info(){fetch('/api/info').then(function(r){return r.json()}).then(funct
   if(j.broken){var m=$('fwmsg');m.className='err';m.textContent='音楽のプログラムが壊れています。.ino.bin を送って直してください'}}).catch(function(){})}
 var sel={},MV=null;   // step67: 選んだもの(名前 → {d})、動かしている途中のもの {dir, items:[{n,d}]}
 // 本体が使う物(Wi-Fi ツールの MV_LOCKED と同じ)。名前の変更・動かすはできない
-function locked(p){var l=p.toLowerCase();return ['/wifitool.bin','/update.bin','/.catalog','/.player','/system volume information'].some(function(t){return l==t||l.indexOf(t+'/')==0})}
+function locked(p){var l=p.toLowerCase();return ['/wifitool.bin','/wifitool.old','/update.bin','/.catalog','/.player','/system volume information'].some(function(t){return l==t||l.indexOf(t+'/')==0})}
 function nameOk(n){if(!n||n[0]=='.'||/[\/\\:*?"<>|]/.test(n)||n.indexOf('..')>=0){alert('使えない字があります(/ \\ : * ? " < > | と、頭の点)');return false}if(plBytes(n)>200){alert('名前が長すぎます');return false}return true}
 function load(p,keep){   // keep: 出ている知らせを消さない
   if(!keep)msg('読んでいます…');
@@ -485,6 +495,38 @@ $('fw').onchange=function(){
     function(e){m.className='err';m.textContent='更新できませんでした: '+e})};
 $('exit').onclick=function(){if(!plGuard())return;if(!confirm('Wi-Fi モードを終わりますか？'))return;
   post('/api/exit').then(function(){document.body.innerHTML='<h1>終わりました</h1><p>本体が再起動します。この画面は閉じてください。</p>'}).catch(function(x){alert('終われません: '+x.message)})};
+// step159: インターネットから更新。st は wifi_tool.ino の NET_xxx と同じ番号
+var NET={},netTimer=0,netMiss=0;
+function verNum(s){var m=/^v(\d+)\.(\d+)(?:\.(\d+))?$/.exec(s||'');return m?(+m[1])*1e6+(+m[2])*1e3+(+(m[3]||0)):-1}
+function netKind(cur,tag){var a=verNum(cur),b=verNum(tag);return a<0||b<0?'trial':b>a?'new':b==a?'same':'old'}   // trial: stepNN_… のような試しの版は、番号で比べられない
+function netShow(j){NET=j;
+  var m=$('netmsg'),go=$('netgo'),pr=$('netprog'),busy=j.st==1||(j.st>=3&&j.st<=5),k=netKind(j.cur,j.tag),t='',w=['音楽のプログラム','Wi-Fi ツール'][j.i];
+  if(!j.home&&!busy&&j.st!=6)t='家の Wi-Fi につないだときだけ使えます(下の「家の Wi-Fi」で覚えさせて、入り直してください)。';
+  else if(j.st==1)t='GitHub に聞いています…';
+  else if(j.st==2)t=(j.broken?'公開されている版は '+j.tag+' です。音楽のプログラムが壊れているので、入れ直してください。':
+    k=='new'?'新しい版 '+j.tag+' があります(今は '+j.cur+')。':
+    k=='same'?'最新です('+j.cur+')。':
+    k=='old'?'公開されている版は '+j.tag+' で、今の '+j.cur+' の方が新しいです。':
+    '公開されている版は '+j.tag+' です。今は試しの版('+j.cur+')なので、どちらが新しいかは番号では分かりません。')+' ダウンロードは '+size(j.size)+'。';
+  else if(j.st==3)t=w+'を受け取っています… '+j.pct+'%';
+  else if(j.st==4)t=w+'が正しく届いたか確かめています… '+j.pct+'%';
+  else if(j.st==5)t='本体に書いています… '+j.pct+'%(電源を切らないで)';
+  else if(j.st==6)t='更新しました。本体が再起動します。この画面は閉じてください。'+(j.note||'');
+  else if(j.st==7)t='できませんでした: '+j.err+(j.broken?'。音楽のプログラムが途中までしか書けていません。電源を切らずに、もう一度更新してください':'。今のソフトは変わっていません');
+  m.textContent=t;m.className=j.st==7||j.broken&&!busy?'err':'';
+  pr.hidden=!(j.st>=3&&j.st<=5);pr.value=j.pct;
+  $('netchk').disabled=busy||!j.home||j.st==6;
+  go.hidden=!(j.tag&&j.home&&(j.st==2||j.st==7));
+  go.textContent=j.broken||k=='same'?j.tag+' を入れ直す':k=='new'?j.tag+' に更新する':j.tag+' を入れる';go.className=k=='new'||j.broken?'main':'';
+  clearTimeout(netTimer);if(busy)netTimer=setTimeout(net,1000)}
+function net(){fetch('/api/net').then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(j){netMiss=0;netShow(j)}).catch(function(){
+  clearTimeout(netTimer);if(++netMiss<20)netTimer=setTimeout(net,1500);
+  else{$('netmsg').className='err';$('netmsg').textContent='本体から返事がありません。本体の画面を見てください'}})}
+function netPost(u){netMiss=0;post(u).then(net).catch(function(x){net();alert('できませんでした: '+x.message)})}
+$('netchk').onclick=function(){this.disabled=true;$('netmsg').textContent='GitHub に聞いています…';netPost('/api/net/check')};
+$('netgo').onclick=function(){if(!plGuard())return;var k=netKind(NET.cur,NET.tag);
+  if(!confirm(NET.tag+' を入れますか？ 終わると本体が再起動します。'+(!NET.broken&&(k=='old'||k=='trial')?'\n今の '+NET.cur+' より古くなるかもしれません。':'')))return;
+  this.hidden=true;netPost('/api/net/update?tag='+q(NET.tag))};
 var homeTimer=0;
 function home(){fetch('/api/home').then(function(r){return r.json()}).then(function(j){
   var st=$('homestat');
@@ -568,11 +610,11 @@ var SND=[
 var EQF=['60Hz','250Hz','1kHz','4kHz','12kHz'];
 var SKS=[5,10,15,30],SKL=[30,60,120,180,300,600];
 var FA=['なし','シャッフル','リピート','BT/有線','','','プレイリストに追加','速さ','高さ','EQ プリセット','音を元に戻す',
- 'フォルダを開く','プレイリストを開く','再生中のリスト','BT機器','イコライザー','設定','画面を消す','スリープタイマー','','','表示','視覚化','譜面','BPM を決める'];
+ 'フォルダを開く','プレイリストを開く','再生中のリスト','BT機器','イコライザー','設定','画面を消す','スリープタイマー','','','表示','視覚化','譜面','BPM を決める','お気に入り'];
 var FG=['再生','エフェクト','開く'];
 var FKN=['F1 短く押す','F1 長く押す','F2 短く押す','F2 長く押す','F3 短く押す','F3 長く押す'];
 var SDEF={bl:3,sty:0,col:0,dim:2,off:2,auto:2,sks:1,skl:1,vlw:0,vlb:0,dsp:1,artv:0,batv:0,rg:1,xf:0,xfa:0,vzb:0,xfb:0,xfq:0,dimu:0,offu:0,blog:0,vzf:1,gmf:0,gms:1,anim:1,topc:0,keym:0,bswp:0,ledm:0,ledb:1,ledg:2,ledr:3,alm:0,alh:7,alt:0,alv:3,als:0,alk:0,btw:1,shuf:0,rep:0,spd:100,pit:0,eqp:0,eqc:[0,0,0,0,0],
- fk:[1,4,2,13,3,20],pd:[1,2,3,4,5,6,18,21,7,8,9,10,15,24,0,0,11,12,13,14,16,17,22,23],jack:2};
+ fk:[1,4,2,13,3,20],pd:[1,2,3,4,5,6,18,21,7,8,9,10,15,24,25,0,11,12,13,14,16,17,22,23],jack:2};
 var SV=null;
 function sec(s){return s>=60&&s%60==0?(s/60)+'分':s+'秒'}
 function faName(a){var s=(a==4||a==5)?SKS[SV.sks]:(a==19||a==20)?SKL[SV.skl]:0;if(s)return sec(s)+((a==4||a==19)?'戻る':'進む');return FA[a]}
@@ -598,10 +640,10 @@ function srender(){
   srenderKeys()}
 function srenderKeys(){
   var a=$('fks');a.innerHTML='';
-  var ch=[];for(var c=0;c<28;c++)ch.push([c,fkName(c)]);
+  var ch=[];for(var c=0;c<29;c++)ch.push([c,fkName(c)]);
   FKN.forEach(function(n,i){a.appendChild(row(n,mkSel(ch,SV.fk[i],function(){SV.fk[i]=+this.value;sdirty()})))});
   var b=$('pds');b.innerHTML='';
-  var fa=[];for(var k=0;k<25;k++)fa.push([k,faName(k)]);
+  var fa=[];for(var k=0;k<26;k++)fa.push([k,faName(k)]);
   FG.forEach(function(g,gi){var h=document.createElement('h3');h.textContent=g+' ▼';b.appendChild(h);
     for(var r=0;r<8;r++)(function(ix){b.appendChild(row((ix%8+1)+'番目',mkSel(fa,SV.pd[ix],function(){SV.pd[ix]=+this.value;sdirty()})))})(gi*8+r)})}
 function sload(){$('sets').textContent='読んでいます…';
@@ -622,7 +664,7 @@ var SKIND='esp32-music-player-settings';
 function sok(k,v){var t=SETS.concat(SND).filter(function(x){return x[0]==k})[0];if(!t||typeof v!='number'||v%1)return false;
   var o=t[2];return Array.isArray(o[0])?o.some(function(x){return x[0]===v}):v>=0&&v<o.length}
 function aok(a,n,lo,hi){return Array.isArray(a)&&a.length==n&&a.every(function(v){return typeof v=='number'&&v%1==0&&v>=lo&&v<=hi})}
-var SARR=[['fk',6,0,27,'ファンクションキー'],['pd',24,0,24,'プルダウンの中身'],['eqc',5,-12,12,'イコライザーのカスタムの値']];
+var SARR=[['fk',6,0,28,'ファンクションキー'],['pd',24,0,25,'プルダウンの中身'],['eqc',5,-12,12,'イコライザーのカスタムの値']];
 $('sexp').onclick=function(){var dirty=$('smsg').className=='dirty';
   fetch('/api/settings').then(function(r){if(!r.ok)throw new Error(r.status);return r.json()}).then(function(j){
     var s={};SETS.concat(SND).forEach(function(t){s[t[0]]=j[t[0]]});SARR.forEach(function(a){s[a[0]]=j[a[0]]});
@@ -1368,7 +1410,7 @@ $('breload').onclick=batList;
 $('bshowv').onchange=$('bshowp').onchange=batDraw;
 $('bcolv').style.background=BCOL.v;$('bcolp').style.background=BCOL.p;$('bcolr').style.background=BCOL.r;
 window.addEventListener('resize',function(){if(BAT)batDraw()});
-info();clockSync();load('/');home();sload();plList();
+info();clockSync();load('/');home();net();sload();plList();
 var tab0='files';try{tab0=sessionStorage.getItem('tab')||'files'}catch(x){}
 tab(tab0);
 </script></body></html>
