@@ -8,7 +8,7 @@
 // 有線のヘッドホン(PCM5102)で鳴らします。液晶 ST7789、ボタンは MCP23017、時計は RV-3032。
 // 使い方は docs/説明書.md、作り方(ボード・ライブラリ)は README.md。
 //
-// 版: SW_VERSION(step169_v1_3)
+// 版: SW_VERSION(step174_v1_4)
 // 中のコメントの「stepNN」は、作っていったときの番号です。
 //
 // ボード: ESP32 Dev Module(ESP32-WROVER-E、フラッシュ 8MB、PSRAM 有効)
@@ -54,6 +54,7 @@
 #include "chart.h"                     // step60: 譜面ファイルの表示
 #include "sdformat.h"                  // step62: SD カードの初期化
 #include "cassette.h"   // step166
+#include "record.h"     // step172
 #include "btpair.h"                    // step168
 #include "downmix.h"                   // step164: 3ch 以上を左右に混ぜる
 #include "flac.h"                      // step63: FLAC
@@ -190,7 +191,7 @@ const uint16_t SEEK_S_SECS[] = { 5, 10, 15, 30 };
 const int      SEEK_S_DEF    = 1;      // 10秒
 const uint16_t SEEK_L_SECS[] = { 30, 60, 120, 180, 300, 600 };
 const int      SEEK_L_DEF    = 1;      // 1分
-const char*    SW_VERSION   = "v1.3";
+const char*    SW_VERSION   = "v1.4";
 volatile bool  rxMode       = false;   // step151: BT 受信機モードで動いている
 // step154: 受信機モードの様子(LED・EQ・画面いっぱいの絵も見る)
 volatile bool     rxConn     = false;  // スマホがつながっている
@@ -851,6 +852,8 @@ protected:
 const uint8_t K_DIR   = 0;   // フォルダ(並べたときに先に来るよう小さい値)
 const uint8_t K_LIST  = 1;   // プレイリスト(.m3u / .m3u8)
 const uint8_t K_AUDIO = 2;   // 曲(.wav / .mp3)
+const uint8_t K_NEXT   = 3;  // step170: 「次に再生」で割り込ませた曲(まだ鳴っていない。queue だけ。名前は "/" から)
+const uint8_t K_NEXTED = 4;  // step170: 割り込ませた曲で、もう鳴り始めた(ほかの曲に移ったら order から外す)
 
 // step49: vector の中身を PSRAM に置くための入れ物(PSRAM が無ければ内蔵 RAM)
 template <class T> struct PsAlloc {
@@ -868,6 +871,7 @@ template <class T> struct PsAlloc {
   template <class U> bool operator==(const PsAlloc<U>&) const { return true; }
   template <class U> bool operator!=(const PsAlloc<U>&) const { return false; }
 };
+#include "listen.h"                    // step173(PsAlloc を使うのでここ)
 
 struct NameList {
   std::vector<char, PsAlloc<char>>         pool;   // step49: PSRAM に置く(150 項目の上限をなくすため)
@@ -978,13 +982,60 @@ uint32_t xfDone = 0, xfGiveUp = 0;     // 重ねた回数・余裕が足りず�
 // step79: BPM を使うクロスフェード
 float    xfBpmA = 0, xfOffA = 0, xfBpmB = 0, xfOffB = 0;   // 今の曲・次の曲の BPM と最初の拍(秒)。.bpm が無ければ 0
 uint32_t xfStartAt = 0;                // 取り込みを始める所(曲の中の位置。44.1kHz にしたバイト)
+uint32_t xfPlanGen = 0;                // step170: xfPlan のときの nxGen
 uint32_t xfSkip = 0;                   // 次の曲の頭で捨てる量(積む側のバイト。次の曲を最初の拍から入れる)
 volatile uint32_t boundaryStart = 0;   // 前の曲を出し終えたときの playedBytes(ふだん 0。頭を捨てた分だけ進めておく)
+// ---- step171: 区間リピート。位置は曲の中のバイト(playedBytes と同じ)。A・B を決めるのは loop、くり返すのは読み込みタスク
+const uint32_t AB_NONE     = UINT32_MAX;
+const uint32_t AB_MIN      = 44100UL * 4;     // 一番短い区間(1秒)
+const uint32_t AB_BACK     = 44100UL * 4 / 5; // A は押した所より 0.2秒前から(聞いてから押すまでの分)
+const uint32_t AB_FADE     = 128;             // つなぎ目の前と後を、このフレーム数(約3ms)で小さくする(プツッといわないように)
+volatile bool     abSet = false, abOn = false;   // A を決めた / B も決めてくり返している
+volatile uint32_t abA = 0, abB = 0;
+volatile uint32_t abAOff = AB_NONE, abALabel = 0;   // MP3: A の少し前を読み始めるファイルの位置(dataStart から)と、そこから出る音の曲の位置
+volatile uint32_t abVer = 0;           // 変わったら画面を描き直す
+volatile uint32_t abLaps = 0;
+volatile bool     abToA = false;       // 次の seekBy で A へ
+bool     abKeep = false;               // 読み込みタスク: 同じ曲を開き直す間、区間をやめない
+bool     abHit = false;                // 読み込みタスク: B まで積んだ(A へ戻るまで、来た音は捨てる)
+uint32_t abSkipTo = 0;                 // 読み込みタスク: ここまでの音は捨てる(0 なら無し)
+uint32_t abFadeIn = AB_FADE;           // 読み込みタスク: 戻ってから出したフレーム数(AB_FADE まで数える)
+bool     seekKeep = false;             // 読み込みタスク: seekToPcm などで playedBytes を変えない(前の分がまだバッファにある)
+const int AB_RING = 64;
+uint32_t abRing[AB_RING][2];           // MP3 の { ファイルの位置, 曲の位置 }
+int      abRingN = 0, abRingAt = 0;
+portMUX_TYPE abMux = portMUX_INITIALIZER_UNLOCKED;
+void abClear() {
+  if (!abSet && !abOn) return;
+  abOn = abSet = false;
+  abVer = abVer + 1;
+}
+void abRingClear() {
+  portENTER_CRITICAL(&abMux);
+  abRingN = abRingAt = 0;
+  portEXIT_CRITICAL(&abMux);
+}
+// a より前で一番近い「読み始める所」
+void abFind(uint32_t a) {
+  uint32_t off = AB_NONE, lab = 0;
+  portENTER_CRITICAL(&abMux);
+  for (int i = 0; i < abRingN; i++)
+    if (abRing[i][1] <= a && (off == AB_NONE || abRing[i][1] > lab)) { off = abRing[i][0]; lab = abRing[i][1]; }
+  portEXIT_CRITICAL(&abMux);
+  if (off != AB_NONE && a - lab > 5UL * 44100 * 4) off = AB_NONE;   // 離れすぎ(捨てる分が多い)
+  abALabel = lab;
+  abAOff = off;
+}
 volatile bool     pendingSwitch = false;   // 前の曲を出し終えたら、画面の曲を pendingIdx に切り替える(読み込みタスクが見る)
 int               pendingIdx    = -1;
 uint32_t          playedRem     = 0;       // advancePlayed の端数(出力側だけが使う)
 volatile int  curPos     = -1;       // 再生中の曲が order の何番目か(読み込みタスクが開いたら更新)
 volatile int  curIdx     = -1;       // 再生中の曲の queue の番号
+// step170: 次に再生(書き換えるのは queueLock の中)
+const int NX_MAX = 200;                // 1回に割り込ませる曲の数の上限
+volatile bool     nxAny    = false;    // このキューに割り込ませた曲がある
+volatile int      nxAnchor = -1;       // 最後に鳴らした元のリストの曲(queue の番号)
+volatile uint32_t nxGen    = 0;        // 割り込みが変わるたびに増やす(クロスフェードの次の曲の BPM を捨てる合図)
 volatile int  switchReq  = -1;       // loop → 読み込みタスク: order のこの番目へ切り替えて
 volatile int  seekReq    = 0;        // step24: loop → 読み込みタスク: 今の曲の中をこの秒数だけ飛んで(0 なら無し)
 volatile int  switchDir  = 1;        // 切り替え先が再生できないとき、飛ばす向き(1: 次へ、-1: 前へ)。switchReq より先に書く
@@ -1020,6 +1071,8 @@ volatile int  volume     = VOL_START;
 cas::Glide casG;                       // casG.rate: 今の速さ(0〜cas::ONE)
 volatile uint32_t casFillAt = 0;       // 出力側が最後に音を取りに来た時刻
 cas::Hiss casZ;                        // step167: サー音
+rec::Noise recZ;                       // step172: レコードのプチプチ
+volatile bool casWound = false;        // step172: 手で回した後(針は落としていないので、針の音は出さない)
 bool     casVaried = false;            // casG.h の後ろ 4フレームは、受け取ったがまだ出していない(そのまま流す前に出す)
 bool     casPrime  = true;             // step167: casG.h の後ろ 4フレームがまだ無い(render の前に受け取る)
 bool     casClear  = true;             // step167: 音が飛んだ(曲の切り替え・飛ぶ・巻き戻し)。前の音の残りは使わない
@@ -1135,7 +1188,7 @@ bool setDirty   = false;               // 変えたが、まだ NVS に書いて
 // 「設定」の行
 int  setStyle = 0;                     // step31: スタイル(STYLE_NAMES の何番目か)
 int  setTheme = 0;                     // step28: 色。step31: 0 = スタイルに合わせる、k = THEMES[k - 1]
-const int SET_ITEMS    = 51;           // step168: BT の番号・記録(49・50)。step167: カセットの画面・ゆれ・サー音(46〜48)。step166: カセット(43〜45)。step149: 有線イヤホン(42)。step146: 有線のとき BT(41)
+const int SET_ITEMS    = 57;           // step172: レコード(51〜56)。step168: BT の番号・記録(49・50)。step167: カセットの画面・ゆれ・サー音(46〜48)。step166: カセット(43〜45)。step149: 有線イヤホン(42)。step146: 有線のとき BT(41)
 //                                          // step142: 鳴らすもの・アラーム音(39・40)。 step141: アラームの 4つ(35〜38)。 step140: LED の 4つ(31〜34)。 step138: 「十字キー」(29)・「戻る・メニュー」(30)。step135: 「上に出すもの」(28)。step128: 「動き」(27)           // step85: 「電池の記録」で 1つ増えた。step94: 「下がる速さ」(24)。step98: 「画面いっぱいの絵」(25)。step99: 「絵の広げ方」(26)
 // step64: 画面(0〜6)・音(7〜9)・操作(10〜12)・本体(13〜15)の順に並べ替えた。
 // step75: 音に「クロスフェード」(8)と「同じアルバムの見分け方」(9)を足して、後ろを 2つずらした
@@ -1211,6 +1264,13 @@ const int SET_CASV = 46, SET_CASF = 47, SET_CASH = 48;
 const char* const CASF_NAMES[3] = { "オフ", "弱い", "強い" };
 const char* const CASH_NAMES[3] = { "オフ", "小さい", "大きい" };
 int setCasV = 1, setCasF = 1, setCasH = 1;
+// step172: レコード(NVS "rec"・"recv"・"recg"・"recw"・"recf"・"recp")。カセットとは、どちらか片方だけ
+const int SET_REC = 51, SET_RECV = 52, SET_RECG = 53, SET_RECW = 54, SET_RECF = 55, SET_RECP = 56;
+int setRec = 0, setRecV = 1, setRecG = 1, setRecW = 1, setRecF = 1, setRecP = 1;
+void modeExcl(bool recWins) {          // 両方オンなら、片方をオフに
+  if (setCas && setRec) (recWins ? setCas : setRec) = 0;
+}
+bool windOn() { return (setCas && setCasW) || (setRec && setRecW); }   // 左・右を押し続けて巻き戻し・早送り(手で回す)
 // step168: BT の番号の決め方(NVS "btio")・BT の記録("btlg")
 const int SET_BTIO = 49, SET_BTL = 50;
 const char* const BTIO_NAMES[3] = { "自動", "入力する", "聞かない" };
@@ -1304,25 +1364,25 @@ const char* const SEC_NAMES[SEC_COUNT] = { "画面", "音", "操作", "本体" }
 const int FA_NONE = 0, FA_SHUFFLE = 1, FA_REPEAT = 2, FA_OUTPUT = 3, FA_BACK_S = 4, FA_FWD_S = 5, FA_ADDPL = 6,
           FA_SPEED = 7, FA_PITCH = 8, FA_EQNEXT = 9, FA_SOUNDRESET = 10,
           FA_OPEN_FOLDER = 11, FA_OPEN_M3U = 12, FA_OPEN_QUEUE = 13, FA_OPEN_BT = 14, FA_OPEN_EQ = 15, FA_OPEN_SET = 16,
-          FA_SCREENOFF = 17, FA_SLEEP = 18, FA_BACK_L = 19, FA_FWD_L = 20, FA_DISPLAY = 21, FA_VIZ = 22, FA_CHART = 23, FA_BPM = 24, FA_FAV = 25, FA_CASS = 26, FA_COUNT = 27;   // step166: カセット   // step80: BPM を決める   // step32: 歌詞、step33: 「表示」(時間・歌詞・スペクトラム・波形を回す)、step34: 視覚化
+          FA_SCREENOFF = 17, FA_SLEEP = 18, FA_BACK_L = 19, FA_FWD_L = 20, FA_DISPLAY = 21, FA_VIZ = 22, FA_CHART = 23, FA_BPM = 24, FA_FAV = 25, FA_CASS = 26, FA_AB = 27, FA_REC = 28, FA_COUNT = 29;   // step172: レコード   // step171: 区間リピート   // step166: カセット   // step80: BPM を決める   // step32: 歌詞、step33: 「表示」(時間・歌詞・スペクトラム・波形を回す)、step34: 視覚化
 // 飛ぶ操作(4・5・19・20)の名前は秒数から作る(faName / faShort)ので、ここは使わない
 const char* const FA_NAMES[FA_COUNT] = {
   "なし", "シャッフル", "リピート", "BT/有線", "", "", "プレイリストに追加",
   "速さ", "高さ", "EQ プリセット", "音を元に戻す",
   "フォルダ", "プレイリスト", "再生中のリスト", "BT機器", "イコライザー", "設定",   // step90: 「開く」を消した
-  "画面を消す", "スリープタイマー", "", "", "表示", "視覚化", "譜面", "BPM", "お気に入り", "カセット" };
+  "画面を消す", "スリープタイマー", "", "", "表示", "視覚化", "譜面", "BPM", "お気に入り", "カセット", "区間リピート", "レコード" };
 // step90: 操作のアイコン(-1 = 無し)。シャッフル・リピート・出力は今の値で変わる(faIcon)
 const int8_t FA_ICONS[FA_COUNT] = {
   -1, IC_SHUFFLE, IC_REPEAT, IC_WIRED, IC_REWIND, IC_FFWD, IC_ADDPL,
   IC_SPEED, IC_PITCH, IC_SLIDERS, IC_UNDO,
   IC_FOLDER, IC_PLAYLIST, IC_QUEUE, IC_BT, IC_SLIDERS, IC_GEAR,
-  IC_SCREEN, IC_MOON, IC_REWIND, IC_FFWD, IC_CLOCK, IC_BARS, IC_SCORE, IC_METRONOME, IC_HEART, IC_CASSETTE };
+  IC_SCREEN, IC_MOON, IC_REWIND, IC_FFWD, IC_CLOCK, IC_BARS, IC_SCORE, IC_METRONOME, IC_HEART, IC_CASSETTE, IC_AB, IC_RECORD };
 // 再生画面の下の段に出す短い名前。step32: 「F1」の後ろに収まるよう 12px の字で 4文字まで(英数字は半分の幅)
 const char* const FA_SHORT[FA_COUNT] = {
   "なし", "SHUF", "リピート", "BT/有線", "", "", "曲を追加",
   "速さ", "高さ", "EQ", "音を戻す",
   "フォルダ", "m3u", "再生中", "BT機器", "EQ画面", "設定",
-  "画面オフ", "タイマー", "", "", "表示", "視覚化", "譜面", "BPM", "お気に", "カセット" };
+  "画面オフ", "タイマー", "", "", "表示", "視覚化", "譜面", "BPM", "お気に", "カセット", "区間", "レコード" };
 // プルダウン
 const int FG_PLAY = 0, FG_SOUND = 1, FG_OPEN = 2, FG_COUNT = 3;
 const int PD_SLOTS = 8;                // step27: 1つのプルダウンの枠の数(画面の高さで 8行まで)
@@ -1332,7 +1392,7 @@ const int8_t FG_ICONS[FG_COUNT] = { IC_PLAY, IC_SLIDERS, IC_FOLDER };   // step9
 // 最初の中身(step26 と同じ。step32: 再生 ▼ の最後に「歌詞」)。FA_NONE の枠は詰めて出す
 const uint8_t PD_DEF[FG_COUNT][PD_SLOTS] = {
   { FA_SHUFFLE, FA_REPEAT, FA_OUTPUT, FA_BACK_S, FA_FWD_S, FA_ADDPL, FA_SLEEP, FA_DISPLAY },
-  { FA_SPEED, FA_PITCH, FA_EQNEXT, FA_SOUNDRESET, FA_OPEN_EQ, FA_BPM, FA_FAV, FA_NONE },   // step80: BPM を決める、step158: お気に入り
+  { FA_SPEED, FA_PITCH, FA_EQNEXT, FA_SOUNDRESET, FA_OPEN_EQ, FA_BPM, FA_FAV, FA_AB },   // step171: 区間リピート、step80: BPM を決める、step158: お気に入り
   { FA_OPEN_FOLDER, FA_OPEN_M3U, FA_OPEN_QUEUE, FA_OPEN_BT, FA_OPEN_SET, FA_SCREENOFF, FA_VIZ, FA_CHART },   // step34: 視覚化、step61: 譜面
 };
 uint8_t pdItems[FG_COUNT][PD_SLOTS];   // step27: 今の中身(設定で変える。NVS の "pd")。setup で PD_DEF を写す
@@ -1348,16 +1408,16 @@ uint8_t fkAssign[FK_SLOTS] = { 1 + FG_PLAY, FG_COUNT + FA_SHUFFLE, 1 + FG_SOUND,
                                1 + FG_OPEN, FG_COUNT + FA_SCREENOFF };
 bool fkEditing = false;                // ファンクションキーの一覧で、割り当てを変えている途中
 // step65: 割り当てを「種類 → 操作」で選ぶ。操作はどれか 1つの種類に入れる(足すときはここにも足す。uitest で確かめる)
-const uint8_t PC_PLAY[]  = { FA_SHUFFLE, FA_REPEAT, FA_BACK_S, FA_FWD_S, FA_BACK_L, FA_FWD_L, FA_ADDPL, FA_SLEEP, FA_BPM, FA_FAV };   // step80: BPM、step158
+const uint8_t PC_PLAY[]  = { FA_SHUFFLE, FA_REPEAT, FA_BACK_S, FA_FWD_S, FA_BACK_L, FA_FWD_L, FA_ADDPL, FA_SLEEP, FA_BPM, FA_FAV, FA_AB };   // step80: BPM、step158
 const uint8_t PC_SOUND[] = { FA_OUTPUT, FA_SPEED, FA_PITCH, FA_EQNEXT, FA_SOUNDRESET };
 const uint8_t PC_VIEW[]  = { FA_DISPLAY, FA_VIZ, FA_CHART, FA_SCREENOFF };
 const uint8_t PC_OPEN[]  = { FA_OPEN_FOLDER, FA_OPEN_M3U, FA_OPEN_QUEUE, FA_OPEN_BT, FA_OPEN_EQ, FA_OPEN_SET };
-const uint8_t PC_CAS[]   = { FA_CASS };   // step166: 「エフェクト」「音」とは別の種類
+const uint8_t PC_CAS[]   = { FA_CASS, FA_REC };   // step166: 「エフェクト」「音」とは別の種類
 struct PickCat { const char* name; const uint8_t* items; uint8_t count; };
 const int PC_COUNT = 5;
 const PickCat PICK_CATS[PC_COUNT] = {
   { "再生", PC_PLAY, sizeof(PC_PLAY) }, { "音", PC_SOUND, sizeof(PC_SOUND) },
-  { "表示", PC_VIEW, sizeof(PC_VIEW) }, { "開く", PC_OPEN, sizeof(PC_OPEN) }, { "カセット", PC_CAS, sizeof(PC_CAS) } };
+  { "表示", PC_VIEW, sizeof(PC_VIEW) }, { "開く", PC_OPEN, sizeof(PC_OPEN) }, { "カセット・レコード", PC_CAS, sizeof(PC_CAS) } };
 bool pickPd   = false;                 // true なら「▼ の中身」の枠、false なら F キー
 int  pickSlot = 0;                     // どの枠か
 int  pickCat  = 0;                     // 選んでいる種類(-1 = プルダウン)
@@ -1369,6 +1429,7 @@ int  pdCursor = 0;
 String   fkMsg;
 uint32_t fkMsgAt = 0;
 bool     fkMsgShown = false;
+bool     stEatBack = false;            // step173: 「戻る」を聴いた時間の画面が使った
 bool     blForceOff = false;           // 「画面を消す」で消した(ボタンを押すまで消しておく)
 // step158: お気に入り(loop だけが使う)
 const char* FAV_LIST = "/Playlists/お気に入り.m3u8";
@@ -1386,6 +1447,20 @@ uint16_t histCnt[HIST_SHOW];           // 「よく聞く曲」の行の回数
 int      histCntN = 0;
 String   histPend;                     // まだ SD に書いていない行
 bool histIs(const String& p) { return p == HIST_RECENT || p == HIST_MOST; }
+// step173: 聴いた時間(loop だけが使う)
+const char* const ST_FILE = "/.player/listen.txt";
+const int ST_DAY = 0, ST_MON = 1, ST_HOUR = 2, ST_ART = 3, ST_VIEWS = 4;
+int       stView = 0, stPage = 0;      // 出している画面と、いくつ前か(0 = 今)
+bool      stAsk  = false;              // 「全部消しますか」を出している
+bool      stDemo = false;              // 作り物の記録を出している
+lt::Data* stD    = nullptr;            // 開いている間だけ
+LGFX_Sprite* stSpr = nullptr;
+String    stPend;                      // まだ SD に書いていない行
+uint32_t  stMs = 0, stCompactAt = 200 * 1024;
+int32_t   stDay = 0;                   // stMs の日(0 = 時計なし)・時・アーティスト
+int       stHour = 0;
+String    stArt;
+bool      stBig = false;               // ファイルが大きくなった。止まっているときにまとめる
 int      outWant = -1;                 // step25: ファンクションキーで切り替えを頼んだ出力先(outputMode が追いついたら -1)
 // step26: スリープタイマー
 const uint16_t SLEEP_MINS[] = { 0, 15, 30, 45, 60, 90, 120 };   // 0 = オフ。この後ろに「この曲の終わりまで」
@@ -1444,6 +1519,7 @@ const int L_BPM       = 20;          // step80: BPM を決める
 const int L_FIND      = 21;          // step161: 曲を探す(字のマス。listCursor = マスの番号、listTop = 一番上に見えるマスの段)
 const int L_FOUND     = 22;          // step161: 見つかったもの
 const int L_JACKET    = 23;          // step163: ジャケットのマス(listCursor = アルバムの番号、listTop = 一番上に見える段)
+const int L_LISTEN    = 24;          // step173: 聴いた時間(行は無い。stDraw が全部描く)
 // step80: BPM を決める画面の行と、その状態(loop だけが使う。tapQ〜 は割り込みも使う)
 const int BPM_ROWS = 6, BR_TAP = 0, BR_BPM = 1, BR_HALF = 2, BR_OFF = 3, BR_BEAT = 4, BR_DEL = 5;   // step81: クリック音・保存は F キーへ
 const float BPM_LAT_WIRED = 0.03f;     // 押した位置から引く、聞こえる音の遅れ(秒)。有線(I2S の DMA)
@@ -1493,6 +1569,7 @@ bool browseCut = false;              // 多すぎて途中までしか読めな�
 // プレイリストへの追加
 String addPath;                      // 追加する曲(先頭に "/")。addIsFolder ならフォルダ(最後に "/")
 bool   addIsFolder   = false;
+int    addNxIdx      = -1;           // step170: 「割り込みをやめる」を出す曲(queue の番号。-1 なら「次に再生」)
 int    addFromKind   = -1;           // 追加し終わったら戻る一覧(-1なら再生画面)
 int    addFromCursor = 0;
 // プレイリストの中身
@@ -1508,6 +1585,7 @@ const int CF_DELETE = 1;             // プレイリストを削除する
 int    confirmAction = CF_REMOVE;
 int    confirmIdx    = -1;           // 外す曲がプレイリストの何番目か
 String confirmName;
+String confirmPath;                  // step170: その曲(先頭に "/")
 // BT機器。btSaved / btScan / btPeer は BT のタスクも使うので、btMux を取ってからさわる
 portMUX_TYPE btMux = portMUX_INITIALIZER_UNLOCKED;
 BtDev    btSaved[BT_SAVED_MAX];      // 覚えている機器(新しくつながった順)
@@ -2056,17 +2134,34 @@ int findPos(int idx) {
 // queue の曲から再生順を作る(queueLock を取ってから呼ぶ)。
 // シャッフル中は混ぜて、firstIdx(queue の番号。-1なら指定なし)を先頭にする
 void buildOrder(int firstIdx) {
+  // step170: 割り込ませた曲は、シャッフルを切り替えても今の曲の後に残す
+  std::vector<uint16_t, PsAlloc<uint16_t>> wait;
+  int ins = -1;
+  if (nxAny) {
+    for (size_t k = 0; k < order.size(); k++) if (queue.kind(order[k]) == K_NEXT) wait.push_back(order[k]);
+    if (firstIdx >= 0 && firstIdx < queue.size() && queue.kind(firstIdx) != K_AUDIO) { ins = firstIdx; firstIdx = nxAnchor; }
+  }
   order.clear();
   for (int i = 0; i < queue.size(); i++) {
     if (queue.kind(i) == K_AUDIO) order.push_back(i);
   }
-  if (!shuffleOn) return;
-  for (int i = (int)order.size() - 1; i > 0; i--) {
-    int j = random(i + 1);
-    std::swap(order[i], order[j]);
+  if (shuffleOn) {
+    for (int i = (int)order.size() - 1; i > 0; i--) {
+      int j = random(i + 1);
+      std::swap(order[i], order[j]);
+    }
+    int k = findPos(firstIdx);
+    if (k > 0) std::swap(order[0], order[k]);
   }
-  int k = findPos(firstIdx);
-  if (k > 0) std::swap(order[0], order[k]);
+  int at = findPos(firstIdx) + 1;
+  if (ins >= 0) order.insert(order.begin() + at++, (uint16_t)ins);
+  if (!wait.empty()) order.insert(order.begin() + at, wait.begin(), wait.end());
+}
+
+// step170: queue の idx 番目の曲の SD のパス(割り込ませた曲は "/" から持っている)
+String queueFull(int idx) {
+  const char* nm = queue.name(idx);
+  return nm[0] == '/' ? String(nm) : queueBase + nm;
 }
 
 // 読み込みタスクから呼ぶ: 再生順の pos 番目の曲のパス
@@ -2075,7 +2170,7 @@ bool queuePath(int pos, String& path, int& idx) {
   bool ok = pos >= 0 && pos < (int)order.size();
   if (ok) {
     idx = order[pos];
-    path = queueBase + queue.name(idx);
+    path = queueFull(idx);
   }
   xSemaphoreGive(queueLock);
   return ok;
@@ -2088,12 +2183,121 @@ int orderSize() {
   return n;
 }
 
+// step170: 今の曲を idx に決める(queueLock を取ってから、読み込みタスクが呼ぶ)
+void nowIs(int idx) {
+  int p = findPos(idx);
+  if (idx >= 0 && idx < queue.size()) {
+    char& k = queue.pool[queue.offs[idx]];
+    if (k == (char)K_AUDIO) nxAnchor = idx;
+    else if (k == (char)K_NEXT) k = (char)K_NEXTED;
+    if (p < 0 && k == (char)K_NEXTED) {   // 開いている間に外された: 元の曲の後に戻す
+      p = findPos(nxAnchor) + 1;
+      order.insert(order.begin() + p, (uint16_t)idx);
+    }
+  }
+  curIdx = idx;
+  curPos = p;
+  if (!abKeep) abClear();              // step171
+}
+
+// step170: 開けなかった割り込みは、もう鳴らさない
+void nxFailed(int idx) {
+  xSemaphoreTake(queueLock, portMAX_DELAY);
+  if (idx >= 0 && idx < queue.size() && queue.kind(idx) == K_NEXT) queue.pool[queue.offs[idx]] = (char)K_NEXTED;
+  xSemaphoreGive(queueLock);
+}
+
+// step170: 今の曲が終わったら鳴らす曲(order の番目)。リストの終わりを越えて頭へ戻るなら wrap = true
+int nextPos(bool& wrap) {
+  xSemaphoreTake(queueLock, portMAX_DELAY);
+  const int n = order.size(), pos = curPos;
+  int next = pos + 1;
+  wrap = false;
+  if (repeatMode == REP_ONE && pos >= 0 && pos < n && !(pos + 1 < n && queue.kind(order[pos + 1]) == K_NEXT)) {
+    int k = pos;                       // 同じ曲をもう一度。割り込ませた曲なら、その前の元の曲へ
+    if (nxAny) while (k > 0 && queue.kind(order[k]) != K_AUDIO) k--;
+    if (queue.kind(order[k]) == K_AUDIO) next = k;
+  }
+  if (next >= n) { next = 0; wrap = true; }
+  xSemaphoreGive(queueLock);
+  return next;
+}
+
+// step170: 割り込みを変えてよいか(曲の切り替えの途中は 1.5秒まで待つ。loop から)
+bool nxReady() {
+  uint32_t t0 = millis();
+  while (switchReq >= 0 || muting || curPos < 0) {
+    if (millis() - t0 > 1500) return false;
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  return true;
+}
+
+// step170: tracks(先頭の "/" なし)を今の曲の後に入れる。入れた数、だめなら 0(why に理由)
+int nxInsert(NameList& tracks, const char*& why) {
+  int n = min(tracks.size(), NX_MAX);
+  if (n == 0) { why = "曲がありません"; return 0; }
+  if (!nxReady()) { why = noPlayable || orderSize() == 0 ? "再生中の曲がありません" : "もう一度押してください"; return 0; }
+  size_t bytes = 0;
+  for (int i = 0; i < n; i++) bytes += strlen(tracks.name(i)) + 3;
+  // vector は今の 2倍まで取り直すことがある。取れないと止まるので、先に確かめる
+  const size_t need = 2 * (queue.pool.size() + bytes) + 32 * 1024;
+  if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) < need || queue.size() + n > MAX_ENTRIES + 3000) { why = "これ以上入れられません"; return 0; }
+
+  xSemaphoreTake(queueLock, portMAX_DELAY);
+  const int base = pendingSwitch ? findPos(pendingIdx) : curPos;   // 次の曲をもう開いていれば、その後
+  int at = base + 1;
+  while (at < (int)order.size() && queue.kind(order[at]) == K_NEXT) at++;   // 前に入れた分の後ろ
+  if (n == 1) {
+    for (int k = base + 1; k < at; k++) {
+      if (strcasecmp(queue.name(order[k]) + 1, tracks.name(0)) == 0) {
+        xSemaphoreGive(queueLock);
+        why = "もう入っています";
+        return 0;
+      }
+    }
+  }
+  String nm;
+  for (int i = 0; i < n; i++) {
+    nm = "/";
+    nm += tracks.name(i);
+    queue.add(K_NEXT, nm.c_str());
+    order.insert(order.begin() + at + i, (uint16_t)(queue.size() - 1));
+  }
+  nxAny = true;
+  nxGen = nxGen + 1;
+  xSemaphoreGive(queueLock);
+  Serial.printf("次に再生: %d 曲を %d 番目から入れました(今は %d 番目)  %s\n", n, at + 1, base + 1, tracks.name(0));
+  return n;
+}
+
+// step170: 割り込みをやめる(idx は queue の番号)
+bool nxCancel(int idx) {
+  if (!nxReady()) return false;
+  bool ok = false;
+  xSemaphoreTake(queueLock, portMAX_DELAY);
+  int k = findPos(idx);
+  if (k >= 0 && queue.kind(idx) == K_NEXT && !(pendingSwitch && pendingIdx == idx)) {
+    order.erase(order.begin() + k);
+    queue.pool[queue.offs[idx]] = (char)K_NEXTED;
+    if (k < curPos) curPos = curPos - 1;
+    nxGen = nxGen + 1;
+    ok = true;
+  }
+  xSemaphoreGive(queueLock);
+  Serial.printf("割り込みをやめる: %s\n", ok ? "OK" : "できません");
+  return ok;
+}
+
 // list を新しい再生キューにして、firstIdx(list の番号。-1なら先頭)から再生する(loop から呼ぶ)。
 // 中身を入れ替えるだけなので、list には前のキューが入り、ここでメモリを返す
 void setQueue(NameList& list, const String& base, int firstIdx) {
   xSemaphoreTake(queueLock, portMAX_DELAY);
   std::swap(queue, list);
   queueBase = base;
+  order.clear();                       // step170: 前のキューの割り込みは捨てる
+  nxAny = false;
+  nxAnchor = -1;
   buildOrder(firstIdx);
   int pos = max(findPos(firstIdx), 0);
   curPos = -1;
@@ -2131,6 +2335,8 @@ uint32_t  lyVer    = 0;                // 読み直すたびに増やす(画面�
 const int DM_TIME = 0, DM_LYRICS = 1, DM_SPEC = 2, DM_WAVE = 3, DM_ART = 4, DM_COUNT = 5;   // step58: DM_ART
 const int DM_CASS = 5;                 // step167: カセットの画面。「表示」では選べない(areaMode だけが返す)
 bool casViewOn() { return setCas && setCasV; }
+const int DM_REC = 6;                  // step172: レコードの画面(DM_CASS と同じ扱い)
+bool recViewOn() { return setRec && setRecV; }
 bool casShell = false;                 // step167: カセットの外側を描いてある
 const char* const DM_NAMES[DM_COUNT] = { "時間", "歌詞", "スペクトラム", "波形", "アルバムアート" };
 int       dispMode = DM_LYRICS;        // step32 の「歌詞: 出す」と同じ
@@ -2916,6 +3122,7 @@ void casDrawShell() {
 
 // ラベルの字(k = 0 曲名、1 アーティスト)
 void casDrawText(int k) {
+  if (recViewOn()) { recDrawText(k); return; }   // step172
   const int y = casY() + (k ? 30 : 11);
   const uint16_t col = k ? CAS_INK2 : CAS_INK;
   LovyanGFX* g = casLbl ? (LovyanGFX*)casLbl : gx;
@@ -2963,6 +3170,197 @@ void casDrawLabel(const String& title, const String& artist, bool ok) {
   gx->drawString(fitEllipsis(artist, 228), 120, y + 28);
 }
 
+// ---------------- step172: レコードの画面 ----------------
+//   台と盤(recBg)は 1回だけ描く。送る絵(recOut)に、回したラベルと針を重ねる。針が動かない間は、ラベルの所だけ送る
+//   字の流し方はカセットと同じ(casText・casOff・casScroll)。240 の液晶は 1行に「曲名 / アーティスト」
+LGFX_Sprite* recBg  = nullptr;         // 台と盤(REC_W × recH()、PSRAM)
+LGFX_Sprite* recOut = nullptr;         // 送る絵(同じ大きさ)
+LGFX_Sprite* recLab = nullptr;         // ラベルの元の絵(recLabD() の四角)
+LGFX_Sprite* recTxt = nullptr;         // 字を流す所(228 × 25)
+const int REC_X = 8, REC_W = 224, REC_TW = 228;
+const uint16_t REC_BODY = RGB565(0x34, 0x38, 0x42), REC_EDGE = RGB565(0x78, 0x80, 0x90), REC_SILVER = RGB565(0xD0, 0xD4, 0xDC);
+float    recAng = 0, recArmR = -1;     // ラベルの向き・針の所(盤の真ん中からの長さ)
+float    recArmNx = 0;                 // 描いてある針の x
+bool     recLamp = false, recLabArt = false;
+uint32_t recAt = 0, recArmAt = 0, recLabVer = UINT32_MAX;
+int      recLabIdx = -2;
+uint32_t recUs = 0, recN = 0, recArmN = 0, recMaxUs = 0, recBgUs = 0;   // シリアル rec に出す
+int   recH()    { int h = clAreaEnd() - clBodyTop(); return casTall() ? min(160, h - 76) : h - 36; }
+int   recY()    { return clBodyTop() + (casTall() ? 2 : 0); }
+int   recR()    { return recH() / 2 - 5; }
+float recK()    { return recR() / 75.0f; }
+int   recLabD() { return recR() * 84 / 100 / 2 * 2; }
+int   recCx()   { int a = recH() / 2 + 3; return a + max(0, (int)((REC_W - (a + 134 * recK())) / 2)); }
+
+void recFree() {                       // レコードの画面をやめたら返す(約190KB)
+  LGFX_Sprite** s[4] = { &recBg, &recOut, &recLab, &recTxt };
+  for (int i = 0; i < 4; i++) {
+    if (!*s[i]) continue;
+    (*s[i])->deleteSprite();
+    delete *s[i];
+    *s[i] = nullptr;
+  }
+}
+bool recSprite(LGFX_Sprite*& s, int w, int h) {   // 無ければ・大きさが違えば作る
+  if (s && s->width() == w && s->height() == h) return true;
+  if (!s) {
+    s = new LGFX_Sprite(&lcd);
+    s->setPsram(true);
+    s->setColorDepth(16);
+  }
+  s->deleteSprite();
+  if (s->createSprite(w, h)) return true;
+  delete s;
+  s = nullptr;
+  return false;
+}
+
+void recMakeBg() {
+  uint32_t t0 = micros();
+  const int H = recH(), R = recR(), cx = recCx(), cy = H / 2, lr = recLabD() / 2;
+  recBg->fillSprite(COL_BG);
+  recBg->fillRoundRect(0, 0, REC_W, H, 8, REC_BODY);
+  recBg->drawRoundRect(0, 0, REC_W, H, 8, REC_EDGE);
+  recBg->fillSmoothCircle(cx, cy, R + 3, REC_EDGE);
+  const uint16_t c0 = RGB565(0x10, 0x10, 0x12), c1 = RGB565(0xC8, 0xD0, 0xE0);
+  for (int v = -R; v <= R; v++) {
+    for (int u = -R; u <= R; u++) {
+      int d2 = u * u + v * v;
+      if (d2 > R * R) continue;
+      float r = sqrtf((float)d2) + 0.01f;
+      float t = r < lr + 5 || r > R - 2 ? 26 : (int)(r * 1.3f) % 3 ? 6 : 18;   // みぞ
+      float c = (u * 0.5f + v * 0.866f) / r, q = (u * 0.9f - v * 0.436f) / r;  // 光の筋(2本。盤が回っても動かない)
+      c *= c; c *= c; c *= c;
+      q *= q; q *= q; q *= q;
+      recBg->drawPixel(cx + u, cy + v, mix565(c0, c1, (int)(t + c * 85 + q * 34)));
+    }
+  }
+  recBg->setFont(&fonts::Font2);
+  recBg->setTextDatum(middle_right);
+  recBg->setTextColor(REC_EDGE);
+  recBg->drawString("33", REC_W - 22, H - 12);
+  recBgUs = micros() - t0;
+}
+
+// ラベルの元の絵: ジャケットの絵があれば、それ。無ければ色の紙
+void recMakeLab() {
+  const int d = recLabD(), c = d / 2;
+  recLabArt = artReady && artSpr && artSprSize == d;
+  if (recLabArt) { artSpr->pushSprite(recLab, 0, 0); return; }
+  const uint16_t band = TH->mono ? RGB565(0xE0, 0xB0, 0x20) : mix565(COL_BAR, COL_ACC, 90), ink = RGB565(0x28, 0x24, 0x20);
+  recLab->fillSprite(band);
+  recLab->fillSmoothCircle(c, c, c - 4, mix565(band, 0xFFFF, 70));
+  recLab->fillRect(8, c - 1, c / 2, 2, band);
+  recLab->fillRect(d - 8 - c / 2, c - 1, c / 2, 2, band);
+  recLab->setTextColor(ink);
+  recLab->setTextDatum(middle_center);
+  if (d >= 56) recLab->setFont(&fonts::Font4);
+  else recLab->setFont(&fonts::Font2);
+  recLab->drawString("A", c, c * 11 / 20 + 1);
+  recLab->setFont(&fonts::Font2);
+  recLab->drawString("33", c, c * 3 / 2);
+}
+
+void recDrawArm() {                    // recOut に針を描く。recArmR の所まで
+  const float k = recK(), px = recCx() + 114 * k, py = recH() / 2 - 56 * k, L = 118 * k, D = 127.01f * k;
+  const float a = atan2f(56, -114) - acosf(constrain((D * D + L * L - recArmR * recArmR) / (2 * D * L), -1.0f, 1.0f));
+  const float ca = cosf(a), sa = sinf(a), nx = px + L * ca, ny = py + L * sa;
+  LGFX_Sprite* s = recOut;
+  s->fillSmoothCircle((int)px, (int)py, (int)(13 * k), REC_EDGE);
+  s->fillSmoothCircle((int)px, (int)py, (int)(9 * k), REC_BODY);
+  s->drawWideLine(px, py, px - 17 * k * ca, py - 17 * k * sa, 1.5f, REC_SILVER);
+  s->drawWideLine(px - 12 * k * ca, py - 12 * k * sa, px - 18 * k * ca, py - 18 * k * sa, 4.5f * k, REC_SILVER);   // おもり
+  s->drawWideLine(px, py, nx, ny, 1.4f, REC_SILVER);
+  s->fillSmoothCircle((int)px, (int)py, (int)(4 * k), REC_SILVER);
+  s->drawWideLine(nx - 13 * k * ca, ny - 13 * k * sa, nx - 2 * k * ca, ny - 2 * k * sa, 3.6f * k, REC_SILVER);
+  s->drawWideLine(nx - 10 * k * ca, ny - 10 * k * sa, nx - 4 * k * ca, ny - 4 * k * sa, 2 * k, RGB565(0x28, 0x28, 0x30));
+  s->fillCircle(REC_W - 14, recH() - 12, 3, recLamp ? RGB565(0xFF, 0x3C, 0x28) : RGB565(0x58, 0x20, 0x1C));
+  recArmNx = nx;
+}
+
+// ラベルを recAng だけ回して recOut に書く(右回り)
+void recTurn() {
+  const int d = recLabD(), lr = d / 2, cx = recCx(), cy = recH() / 2;
+  const uint16_t* src = (const uint16_t*)recLab->getBuffer();
+  uint16_t* out = (uint16_t*)recOut->getBuffer();
+  if (!src || !out) return;
+  const int32_t ca = (int32_t)(cosf(recAng) * 65536), sa = (int32_t)(sinf(recAng) * 65536);
+  for (int v = -lr; v < lr; v++) {
+    uint16_t* o = out + (cy + v) * REC_W + cx;
+    for (int u = -lr; u < lr; u++) {
+      if ((u * 2 + 1) * (u * 2 + 1) + (v * 2 + 1) * (v * 2 + 1) > d * d) continue;
+      int x = lr + ((u * ca + v * sa) >> 16), y = lr + ((v * ca - u * sa) >> 16);
+      if (x < 0) x = 0; else if (x >= d) x = d - 1;
+      if (y < 0) y = 0; else if (y >= d) y = d - 1;
+      o[u] = src[y * d + x];
+    }
+  }
+  recOut->fillCircle(cx, cy, 2, REC_SILVER);
+}
+void recPush(int x, int y, int w, int h) {   // recOut のこの所だけ送る
+  gx->setClipRect(REC_X + x, recY() + y, w, h);
+  recOut->pushSprite(gx, REC_X, recY());
+  gx->clearClipRect();
+}
+// 針・ランプまで全部作り直す
+void recCompose() {
+  memcpy(recOut->getBuffer(), recBg->getBuffer(), (size_t)REC_W * recH() * 2);
+  recTurn();
+  recDrawArm();
+}
+// 針のあるべき所。曲の頭は外、終わりは内。曲が無ければ盤の外
+float recArmTo() {
+  if (noPlayable || totalPcm == 0) return recR() * 1.16f;
+  return recR() * (0.95f - 0.39f * min(1.0f, playedBytes / (float)totalPcm));
+}
+
+void recDrawShell() {
+  const int H = recH();
+  gx->fillRect(0, clBodyTop(), 240, clAreaEnd() - clBodyTop(), COL_BG);
+  if (!recSprite(recBg, REC_W, H) || !recSprite(recOut, REC_W, H) || !recSprite(recLab, recLabD(), recLabD())) { recFree(); return; }
+  recMakeBg();
+  recMakeLab();
+  recLabVer = artVer;
+  recLabIdx = curIdx;
+  recArmR = recArmTo();
+  recCompose();
+  recPush(0, 0, REC_W, H);
+  casShell = true;
+}
+
+void recDrawText(int k) {
+  const bool tall = casTall(), big = tall && k == 0;
+  if (!recTxt || (!tall && k)) return;
+  recTxt->fillSprite(COL_BG);
+  recTxt->setFont(big ? (const lgfx::IFont*)&fonts::lgfxJapanGothic_24 : (const lgfx::IFont*)&fonts::lgfxJapanGothic_16);
+  recTxt->setTextColor(tall && k ? COL_LABEL : COL_TEXT);
+  recTxt->setTextDatum(casMax[k] ? top_left : top_center);
+  recTxt->drawString(casText[k], casMax[k] ? -casOff[k] : REC_TW / 2, 0);
+  const int y = recY() + recH() + (tall ? (k ? 31 : 4) : 1);
+  gx->setClipRect(6, y, REC_TW, big ? 25 : 17);
+  recTxt->pushSprite(gx, 6, y);
+  gx->clearClipRect();
+}
+
+// 曲が変わった・描き直すとき(drawTitle から)
+void recDrawLabel(const String& title, const String& artist, bool ok) {
+  if (!casShell) recDrawShell();
+  recSprite(recTxt, REC_TW, 25);
+  const bool tall = casTall();
+  casText[0] = tall || !artist.length() ? title : title + " / " + artist;
+  casText[1] = tall ? artist : String();
+  for (int k = 0; k < 2; k++) {
+    lcd.setFont(tall && k == 0 ? (const lgfx::IFont*)&fonts::lgfxJapanGothic_24 : (const lgfx::IFont*)&fonts::lgfxJapanGothic_16);
+    int over = lcd.textWidth(casText[k]) - REC_TW;
+    casMax[k] = over > 0 ? over + 4 : 0;
+    casOff[k] = 0;
+    casHold[k] = millis() + 1500;
+    casEnd[k] = false;
+    recDrawText(k);
+  }
+  (void)ok;
+}
+
 // 曲名(拡張子を除く)と「何曲目/曲数」
 void drawTitle(int pos) {
   String name;
@@ -2983,6 +3381,8 @@ void drawTitle(int pos) {
     }
     if (casViewOn()) {                 // step167: カセットのラベルに
       casDrawLabel(t, ar, ok);
+    } else if (recViewOn()) {          // step172
+      recDrawLabel(t, ar, ok);
     } else if (clLyLayout()) {         // step65: 歌詞の間は曲名 1行、アーティストと時間を同じ行に(長ければ流す)
       clScrollSet(t, ar);
     } else {
@@ -3078,6 +3478,7 @@ const int MODES_W = 124;
 // step30: シャッフル・リピートはアイコンで出すので、文字は速さ・高さ・EQ だけ
 String modesText(bool shortForm) {
   String s;
+  if (abSet) s += abOn ? "A-B " : "A- ";   // step171
   if (playSpeed != 100) s += "x" + speedText(playSpeed) + " ";
   if (pitchSemi != 0) s += "P" + pitchText(pitchSemi) + " ";
   if (!eqIsFlat()) s += "EQ";          // step21
@@ -3220,7 +3621,7 @@ void drawTime(uint32_t sec, uint32_t totalSec) {
   lcd.setTextPadding(0);
 }
 
-void drawBar(uint32_t pos, uint32_t total) {
+void drawBarBase(uint32_t pos, uint32_t total) {
   if (curStyle == STY_CLASSIC) {       // step64: 細いバーと丸い印(動いたときだけ前の印を消す)
     int bw = total ? (int)((uint64_t)pos * CL_BAR_W / total) : 0;
     if (bw > CL_BAR_W) bw = CL_BAR_W;
@@ -3258,6 +3659,28 @@ void drawBar(uint32_t pos, uint32_t total) {
   const int yb = curStyle == STY_BIG ? 174 + LCD_DY : Y_BAR;   // step136: LCD_DY 下げる。step66: 大きい字は下に状態の段を空ける
   lcd.fillRect(BAR_X, yb, w, BAR_H, COL_BAR);
   lcd.fillRect(BAR_X + w, yb, BAR_W - w, BAR_H, COL_BARBG);
+}
+
+// step171: 進行バーと、区間リピートの A・B の印
+int abBarY(int& h) {
+  if (curStyle == STY_CLASSIC) { h = CL_BAR_H + 4; return CL_BAR_Y - 2; }
+  h = curStyle == STY_CYBER ? CY_BAR_H : BAR_H;
+  return curStyle == STY_BIG ? 174 + LCD_DY : Y_BAR;
+}
+void drawBar(uint32_t pos, uint32_t total) {
+  static uint32_t shown = 0;
+  int h, y = abBarY(h);
+  if (shown != abVer) {                // 印が変わった: 前の印を消してから
+    shown = abVer;
+    lcd.fillRect(BAR_X, y, BAR_W, h, COL_BG);
+  }
+  drawBarBase(pos, total);
+  if (!abSet || total == 0) return;
+  for (int k = 0; k < (abOn ? 2 : 1); k++) {
+    uint32_t v = k ? abB : abA;
+    if (v > total) v = total;
+    lcd.fillRect(BAR_X + (int)((uint64_t)v * (BAR_W - 3) / total), y, 3, h, COL_WARN);
+  }
 }
 
 void drawInfo(size_t filled, uint32_t under) {
@@ -3492,12 +3915,17 @@ void goDeepSleep() {
 
 // 今の再生状態を NVS(ESP32の中のフラッシュ)に保存する(電源を切る前に loop から呼ぶ)
 void saveResume() {
-  String track;
+  String track, anchor;
   xSemaphoreTake(queueLock, portMAX_DELAY);
   int idx = curIdx;
-  if (idx >= 0 && idx < queue.size()) track = queueBase + queue.name(idx);
+  if (idx >= 0 && idx < queue.size()) {
+    track = queueFull(idx);
+    if (queue.kind(idx) == K_NEXTED && nxAnchor >= 0) anchor = queueFull(nxAnchor);   // step170
+  }
   xSemaphoreGive(queueLock);
   histFlush(true);                     // step160: まだ書いていない「聞いた曲」
+  stCommit();                          // step173: まだ書いていない「聴いた時間」
+  stFlush(true);
   // 聞いていた所が少し前から鳴るよう、2秒戻しておく
   uint32_t played = playedBytes;
   uint32_t pos = (track.length() > 0 && played > 2 * BYTES_PER_SEC) ? played - 2 * BYTES_PER_SEC : 0;
@@ -3510,6 +3938,8 @@ void saveResume() {
   pref.putUChar("kind", srcKind);
   pref.putString("src", srcPath);
   pref.putString("track", track);
+  if (anchor.length()) pref.putString("nxa", anchor);   // step170: 割り込ませた曲の途中。元のリストのこの曲の後へ戻る
+  else if (pref.isKey("nxa")) pref.remove("nxa");
   pref.putULong("pos", pos);
   pref.putBool("shuf", shuffleOn);
   pref.putUChar("rep", repeatMode);
@@ -3534,6 +3964,7 @@ bool loadResume() {
   int      kind  = pref.getUChar("kind", SRC_FOLDER);
   String   src   = pref.getString("src", "/");
   String   track = pref.getString("track", "");
+  String   nxa   = pref.isKey("nxa") ? pref.getString("nxa", "") : String();   // step170
   uint32_t pos   = pref.getULong("pos", 0);
   bool     shuf  = pref.getBool("shuf", false);
   int      rep   = pref.getUChar("rep", START_REPEAT);
@@ -3569,8 +4000,9 @@ bool loadResume() {
     queueBase = src;
   }
   int idx = -1;
+  const String& want = nxa.length() ? nxa : track;   // step170: 割り込ませた曲の途中なら、先に元の曲を探す
   for (int i = 0; i < queue.size(); i++) {
-    if (queue.kind(i) == K_AUDIO && track == queueBase + queue.name(i)) { idx = i; break; }
+    if (queue.kind(i) == K_AUDIO && want == queueBase + queue.name(i)) { idx = i; break; }
   }
   buildOrder(idx);
   if (order.empty()) {
@@ -3580,6 +4012,20 @@ bool loadResume() {
   }
   srcKind = kind;
   srcPath = src;
+  if (nxa.length()) {                  // step170: 割り込ませた曲を、元の曲の後に入れ直す
+    nxAnchor = idx;
+    if (track.length() > 1 && SD.exists(track)) {
+      queue.add(K_NEXTED, track.c_str());
+      int at = findPos(idx) + 1;
+      idx = queue.size() - 1;
+      order.insert(order.begin() + at, (uint16_t)idx);
+      nxAny = true;
+      Serial.printf("続きから: 割り込ませた曲。終わったら %s の次へ\n", nxa.c_str());
+    } else {
+      pos = 0;                         // 割り込ませた曲が無い: 元の曲の頭から
+      track = nxa;
+    }
+  }
   resumeStartPos = max(findPos(idx), 0);
   if (idx >= 0) {
     resumeIdx   = idx;
@@ -3666,6 +4112,12 @@ int* setVar(int i) {
     case SET_CASV: return &setCasV;    // step167
     case SET_CASF: return &setCasF;
     case SET_CASH: return &setCasH;
+    case SET_REC: return &setRec;      // step172
+    case SET_RECV: return &setRecV;
+    case SET_RECG: return &setRecG;
+    case SET_RECW: return &setRecW;
+    case SET_RECF: return &setRecF;
+    case SET_RECP: return &setRecP;
     case SET_BTIO: return &setBtIo;    // step168
     case SET_BTL: return &setBtL;
     default:      return &setAuto;
@@ -3713,6 +4165,8 @@ int setCount(int i) {
     case SET_CAS: case SET_CASG: case SET_CASW: return 2;   // step166
     case SET_CASV: return 2;           // step167
     case SET_CASF: case SET_CASH: return 3;
+    case SET_REC: case SET_RECV: case SET_RECG: case SET_RECW: return 2;   // step172
+    case SET_RECF: case SET_RECP: return 3;
     case SET_BTIO: return 3;           // step168
     case SET_BTL: return 2;
     default:      return AUTO_COUNT;
@@ -3759,6 +4213,8 @@ int setDefault(int i) {
     case SET_JACK: return JACK_ALL;    // step149: 止める+ボタン
     case SET_CAS: return 0;            // step166: オフ
     case SET_CASG: case SET_CASW: case SET_CASV: case SET_CASF: case SET_CASH: return 1;   // step167
+    case SET_REC: return 0;            // step172: オフ
+    case SET_RECV: case SET_RECG: case SET_RECW: case SET_RECF: case SET_RECP: return 1;
     case SET_BTIO: case SET_BTL: return 0;   // step168
     default:      return AUTO_DEF;
   }
@@ -3810,6 +4266,8 @@ void loadSettings() {
   int jack = pref.getUChar("jack", JACK_ALL);  // step149
   int cass = pref.getUChar("cas", 0), casg = pref.getUChar("casg", 1), casw = pref.getUChar("casw", 1);   // step166
   int casv = pref.getUChar("casv", 1), casf = pref.getUChar("casf", 1), cash = pref.getUChar("cash", 1);   // step167
+  int recm = pref.getUChar("rec", 0), recv = pref.getUChar("recv", 1), recg = pref.getUChar("recg", 1);   // step172
+  int recw = pref.getUChar("recw", 1), recf = pref.getUChar("recf", 1), recp = pref.getUChar("recp", 1);
   int btio = pref.getUChar("btio", 0), btlg = pref.getUChar("btlg", 0);   // step168
   int ledm = pref.getUChar("ledm", LM_ALL);     // step140
   int alm = pref.getUChar("alm", al::M_OFF), alh = pref.getUChar("alh", 7), alt = pref.getUChar("alt", 0), alv = pref.getUChar("alv", ALV_DEF);   // step141
@@ -3820,6 +4278,7 @@ void loadSettings() {
   bool pdOk = pref.getBytesLength("pd") == sizeof(pd) && pref.getBytes("pd", pd, sizeof(pd)) == sizeof(pd);
   bool chartMoved = pref.getBool("chm", false);  // step61: 「譜面」をプルダウンに入れた(1回だけ。外したら戻さない)
   bool favMoved = pref.getBool("favm", false);   // step158: 「お気に入り」を空き枠に入れた(1回だけ)
+  bool abMoved = pref.getBool("abm", false);     // step171: 「区間リピート」を空き枠に入れた(1回だけ)
   bool bpmMoved = pref.getBool("bpmm", false);   // step80: 「BPM を決める」を「効果 ▼」に入れた(1回だけ)
   pref.end();
   if (fkOk) for (int k = 0; k < FK_SLOTS; k++) fkAssign[k] = fk[k] < FK_CHOICES ? fk[k] : FK_DEF[k];
@@ -3844,8 +4303,14 @@ void loadSettings() {
       for (int g = 0; g < FG_COUNT && !have; g++) for (int r = 0; r < PD_SLOTS && !have; r++)
         if (pdItems[g][r] == FA_NONE) { pdItems[g][r] = FA_FAV; have = true; }
     }
+    if (!abMoved) {                              // step171: どれかの空き枠に
+      bool have = false;
+      for (int g = 0; g < FG_COUNT; g++) for (int r = 0; r < PD_SLOTS; r++) if (pdItems[g][r] == FA_AB) have = true;
+      for (int g = 0; g < FG_COUNT && !have; g++) for (int r = 0; r < PD_SLOTS && !have; r++)
+        if (pdItems[g][r] == FA_NONE) { pdItems[g][r] = FA_AB; have = true; }
+    }
   }
-  if (!chartMoved || !bpmMoved || !favMoved) setDirty = true; // step61・step80: 次に設定を書くときに "chm"・"bpmm" も書く
+  if (!chartMoved || !bpmMoved || !favMoved || !abMoved) setDirty = true; // step61・step80: 次に設定を書くときに "chm"・"bpmm" も書く
   setBl   = bl < BL_COUNT   ? bl : BL_LEVEL_DEF;   // 知らない値なら最初の値
   setDim  = dm < DIM_COUNT  ? dm : DIM_DEF;
   setOff  = of < OFF_COUNT  ? of : OFF_DEF;
@@ -3880,6 +4345,13 @@ void loadSettings() {
   setCasV = casv < 2 ? casv : 1;                 // step167
   setCasF = casf < 3 ? casf : 1;
   setCasH = cash < 3 ? cash : 1;
+  setRec  = recm < 2 ? recm : 0;                 // step172
+  setRecV = recv < 2 ? recv : 1;
+  setRecG = recg < 2 ? recg : 1;
+  setRecW = recw < 2 ? recw : 1;
+  setRecF = recf < 3 ? recf : 1;
+  setRecP = recp < 3 ? recp : 1;
+  modeExcl(false);
   setBtIo = btio < 3 ? btio : 0;                 // step168
   setBtL  = btlg < 2 ? btlg : 0;
   setLedM = ledm < LM_COUNT ? ledm : LM_ALL;     // step140
@@ -3930,6 +4402,8 @@ void printSettings() {
   Serial.printf("設定(step149): 有線イヤホン=%s\n", JACK_NAMES[setJack]);
   Serial.printf("設定(step166): カセットモード=%s 始め・止めの音=%s 巻き戻し・早送り=%s\n", CAS_NAMES[setCas], CAS_NAMES[setCasG], CAS_NAMES[setCasW]);
   Serial.printf("設定(step167): カセットの画面=%s ゆれ=%s サー音=%s\n", CAS_NAMES[setCasV], CASF_NAMES[setCasF], CASH_NAMES[setCasH]);
+  Serial.printf("設定(step172): レコードモード=%s 画面=%s 回り始め・止まる音=%s 手で回す=%s ゆれ=%s プチプチ音=%s\n", CAS_NAMES[setRec], CAS_NAMES[setRecV],
+                CAS_NAMES[setRecG], CAS_NAMES[setRecW], CASF_NAMES[setRecF], CASH_NAMES[setRecP]);
   Serial.printf("設定(step168): BT の番号の決め方=%s BT の記録=%s\n", BTIO_NAMES[setBtIo], CAS_NAMES[setBtL]);
   Serial.printf("設定(step140): LED=%s 青=%s 緑=%s 赤=%s\n", LM_NAMES[setLedM], LR_NAMES[setLed[0]], LR_NAMES[setLed[1]], LR_NAMES[setLed[2]]);
   Serial.printf("設定(step141): アラーム=%s %d:%02d 音量 %d%%\n", ALM_NAMES[setAlm], setAlH, setAlT * AL_STEP_MIN, ALV_PCT[setAlV]);
@@ -3943,6 +4417,7 @@ void setStep(int i, int d) {
   if ((i == SET_ALH || i == SET_ALT) && (d == 1 || d == -1)) nv = (*v + d + setCount(i)) % setCount(i);   // step141: 時・分は端の次が反対側
   if (nv == *v) return;
   *v = nv;
+  if (i == SET_CAS || i == SET_REC) modeExcl(i == SET_REC);   // step172
   setDirty = true;
   printSettings();
   if (i == SET_THEME || i == SET_STYLE) applyLook();   // step28、step31
@@ -4005,6 +4480,12 @@ void saveSettings() {
   pref.putUChar("casv", setCasV);                    // step167
   pref.putUChar("casf", setCasF);
   pref.putUChar("cash", setCasH);
+  pref.putUChar("rec", setRec);                      // step172
+  pref.putUChar("recv", setRecV);
+  pref.putUChar("recg", setRecG);
+  pref.putUChar("recw", setRecW);
+  pref.putUChar("recf", setRecF);
+  pref.putUChar("recp", setRecP);
   pref.putUChar("btio", setBtIo);                    // step168
   pref.putUChar("btlg", setBtL);
   pref.putUChar("ledm", setLedM);                    // step140
@@ -4021,6 +4502,7 @@ void saveSettings() {
   pref.putBytes("pd", pdItems, sizeof(pdItems));
   pref.putBool("chm", true);                         // step61
   pref.putBool("favm", true);                        // step158
+  pref.putBool("abm", true);                         // step171
   pref.putBool("bpmm", true);                        // step80
   pref.end();
   Serial.println("設定を保存しました");
@@ -5461,12 +5943,13 @@ void eqStep(int k, int d) {
 
 // step20: 一番上のメニュー
 // step90: シャッフル・リピート・スリープタイマーは 設定 > 再生 へ移した
-const int MENU_ITEMS   = 5;
+const int MENU_ITEMS   = 6;
 const int MENU_SONGS   = 0;            // 「曲を選ぶ >」
 const int MENU_SOUND   = 1;            // 「音の調整 >」
 const int MENU_BT      = 2;            // 「BT機器 >」
-const int MENU_SETTINGS = 3;           // step23: 「設定 >」
-const int MENU_POWER   = 4;            // 「電源を切る」
+const int MENU_LISTEN  = 3;            // step173: 「聴いた時間 >」
+const int MENU_SETTINGS = 4;           // step23: 「設定 >」
+const int MENU_POWER   = 5;            // 「電源を切る」
 // step23: 「情報」の行
 const int INFO_ITEMS   = 14;
 const int INFO_SDFMT   = 13;           // step62: SD カードを初期化(決定を 2回。一番下)
@@ -5502,14 +5985,14 @@ const int LIC_N = sizeof(LIC_LINES) / sizeof(LIC_LINES[0]);
 //   グループの行: SET_xxx の番号 / SE_GROUP + グループ(下のグループを開く)/ SE_INFO + ページ(情報の画面を開く)
 //   step90: SE_PLAY + PR_xxx = 再生の行(シャッフル・リピート・スリープタイマー。決定で次の値へ)
 const int SE_GROUP = 100, SE_INFO = 200, SE_PLAY = 300, SE_CLK = 400, SE_RX = 500;   // step151: SE_RX = BT 受信機モードに入る行   // step150: SE_CLK + CK_xxx = 時計の行
-const int PR_SHUF = 0, PR_REP = 1, PR_SLEEP = 2;
-const int GS_TOP = 0, GS_SCREEN = 1, GS_SCRTIME = 2, GS_SOUND = 3, GS_XF = 4, GS_CTRL = 5, GS_POWER = 6, GS_PLAY = 7, GS_VIZ = 8, GS_LED = 9, GS_ALM = 10, GS_CLOCK = 11, GS_CAS = 12, GS_BT = 13, GS_COUNT = 14;   // step168: Bluetooth   // step166: カセット   // step150: 時計   // step141: アラーム。   // step140: LED
+const int PR_SHUF = 0, PR_REP = 1, PR_SLEEP = 2, PR_AB = 3;   // step171
+const int GS_TOP = 0, GS_SCREEN = 1, GS_SCRTIME = 2, GS_SOUND = 3, GS_XF = 4, GS_CTRL = 5, GS_POWER = 6, GS_PLAY = 7, GS_VIZ = 8, GS_LED = 9, GS_ALM = 10, GS_CLOCK = 11, GS_CAS = 12, GS_BT = 13, GS_REC = 14, GS_COUNT = 15;   // step172: レコード   // step168: Bluetooth   // step166: カセット   // step150: 時計   // step141: アラーム。   // step140: LED
 const int IP_SDUP = 0, IP_INFO = 1, IP_LIC = 2, IP_COUNT = 3;   // step145: ライセンス
-const int SG_MAX = 14;                 // step168: 14行。step166: 13行
+const int SG_MAX = 15;                 // step168: 14行。step166: 13行
 //                 // step150: 一番上が 11行。step151: 12行
 struct SetGroup { const char* name; int8_t parent; int8_t icon; uint8_t n; int16_t rows[SG_MAX]; };
 const SetGroup SET_GROUPS[GS_COUNT] = {
-  { "設定", -1, IC_GEAR, 14, { SE_GROUP + GS_PLAY, SE_GROUP + GS_ALM, SE_GROUP + GS_CLOCK, SE_RX, SE_GROUP + GS_SCREEN, SE_GROUP + GS_VIZ, SE_GROUP + GS_SOUND, SE_GROUP + GS_CAS, SE_GROUP + GS_BT, SE_GROUP + GS_CTRL,
+  { "設定", -1, IC_GEAR, 15, { SE_GROUP + GS_PLAY, SE_GROUP + GS_ALM, SE_GROUP + GS_CLOCK, SE_RX, SE_GROUP + GS_SCREEN, SE_GROUP + GS_VIZ, SE_GROUP + GS_SOUND, SE_GROUP + GS_CAS, SE_GROUP + GS_REC, SE_GROUP + GS_BT, SE_GROUP + GS_CTRL,
                               SE_GROUP + GS_POWER, SE_INFO + IP_SDUP, SE_INFO + IP_INFO, SE_INFO + IP_LIC } },   // step145: ライセンス   // step90: 再生 > を一番上に。step94: 視覚化 >
   { "画面", GS_TOP, IC_SCREEN, 9, { SET_BL, SET_STYLE, SET_THEME, SET_ANIM, SET_ARTV, SET_BATV, SET_TOPC, SE_GROUP + GS_SCRTIME, SE_GROUP + GS_LED } },   // step140: LED >   // step135: 上に出すもの。step128: 動き   // step94: 視覚化の拍は「視覚化」へ
   { "画面の時間", GS_SCREEN, IC_MOON, 4, { SET_DIM, SET_OFF, SET_DIMU, SET_OFFU } },
@@ -5517,13 +6000,14 @@ const SetGroup SET_GROUPS[GS_COUNT] = {
   { "クロスフェード", GS_SOUND, IC_SPEAKER, 4, { SET_XF, SET_XFA, SET_XFB, SET_XFQ } },
   { "操作", GS_TOP, IC_KEYS, 6, { SET_KEYM, SET_BSWP, SET_SKS, SET_SKL, SET_FKEYS, SET_JACK } },   // step149: 有線イヤホン。step138: 十字キー・戻る・メニュー
   { "電源", GS_TOP, IC_POWER, 3, { SET_AUTO, SET_BLOG, SET_BTW } },   // step146: 有線のとき BT
-  { "再生", GS_TOP, IC_PLAY, 3, { SE_PLAY + PR_SHUF, SE_PLAY + PR_REP, SE_PLAY + PR_SLEEP } },   // step90: メニューから移した
+  { "再生", GS_TOP, IC_PLAY, 4, { SE_PLAY + PR_SHUF, SE_PLAY + PR_REP, SE_PLAY + PR_AB, SE_PLAY + PR_SLEEP } },   // step90: メニューから移した
   { "視覚化", GS_TOP, IC_BARS, 4, { SET_VZF, SET_VZB, SET_GMF, SET_GMS } },   // step94: 棒の下がる速さ・拍の取り方。step98: 画面いっぱいの絵。step99: 絵の広げ方
   { "LED", GS_SCREEN, IC_SUN, 4, { SET_LEDM, SET_LEDB, SET_LEDG, SET_LEDR } },   // step140
   { "アラーム", GS_TOP, IC_CLOCK, 6, { SET_ALM, SET_ALH, SET_ALT, SET_ALV, SET_ALS, SET_ALK } },   // step141。step142: 鳴らすもの・アラーム音
   { "時計", GS_TOP, IC_CLOCK, 6, { SE_CLK + 0, SE_CLK + 1, SE_CLK + 2, SE_CLK + 3, SE_CLK + 4, SE_CLK + 5 } },   // step150: 年・月・日・時・分・合わせる
   { "カセット", GS_TOP, IC_CASSETTE, 6, { SET_CAS, SET_CASV, SET_CASG, SET_CASW, SET_CASF, SET_CASH } },   // step166。step167: 画面・ゆれ・サー音
   { "Bluetooth", GS_TOP, IC_BT, 2, { SET_BTIO, SET_BTL } },   // step168
+  { "レコード", GS_TOP, IC_RECORD, 6, { SET_REC, SET_RECV, SET_RECG, SET_RECW, SET_RECF, SET_RECP } },   // step172
 };
 // 情報の画面の 2ページ(行は INFO_xxx)。SD と更新 = 決定で何かが起きる行、情報 = 見るだけの行
 const int IP_MAX = 12;                 // step135: 時計の行で 1つ増えた
@@ -5675,11 +6159,12 @@ int listCount() {
     case L_BTDEV:     return btRowCount;
     case L_BROWSE:    return browse.size() + (browseHasAudio ? 1 : 0);
     case L_PLAYLISTS: return browse.size();
-    case L_ADDTO:     return browse.size() + 2;    // 先頭は「アラームで鳴らす」(step142)、次は「新しいプレイリスト」
+    case L_ADDTO:     return browse.size() + 3;    // 「次に再生」(step170)・「アラームで鳴らす」(step142)・「新しいプレイリスト」が先頭
     case L_PLVIEW:    return browse.size() + 2;    // 先頭は「再生」、最後は「削除」
-    case L_CONFIRM:   return 2;
+    case L_CONFIRM:   return confirmAction == CF_REMOVE ? 3 : 2;   // step170: 曲なら「次に再生」も
     case L_ARTISTS:   return libOk ? (int)libV.nArtists : 0;   // step47
     case L_FIND:      return libOk ? (int)fdCand.size() + (fdQn > 0 ? 1 : 0) : 0;   // step161: 字があれば、0 番は「見つかったもの」
+    case L_LISTEN:    return 1;          // step173: 行は無いが、ボタンを受けるため
     case L_JACKET:    return libOk ? (int)libV.nAlbums : 0;    // step163
     case L_FOUND:     return libOk ? (int)fdHit.size() + (findSongs() > 1 ? 1 : 0) : 0;
     case L_ALBUMS: {
@@ -5716,9 +6201,10 @@ String listTitle() {
     case L_QUEUE:     return String(shuffleOn ? "再生中のリスト(シャッフル) " : "再生中のリスト ") + order.size() + "曲";
     case L_ADDTO:     return addIsFolder ? "追加先を選ぶ(フォルダ)" : "追加先を選ぶ";
     case L_PLVIEW:    return displayName(plPath.c_str()) + " " + browse.size() + "曲" + (browseCut ? "(一部)" : "");
-    case L_CONFIRM:   if (histIs(plPath)) return confirmAction == CF_REMOVE ? "この曲の記録を消しますか?" : "聞いた記録を全部消しますか?";   // step160
-                      return confirmAction == CF_REMOVE ? "曲を外しますか?" : "プレイリストを削除しますか?";
+    case L_CONFIRM:   if (histIs(plPath)) return confirmAction == CF_REMOVE ? "この曲をどうしますか?" : "聞いた記録を全部消しますか?";   // step160
+                      return confirmAction == CF_REMOVE ? "この曲をどうしますか?" : "プレイリストを削除しますか?";
     case L_FIND:      return "曲を探す";   // step161
+    case L_LISTEN:    return stDemo ? "聴いた時間(見本)" : "聴いた時間";   // step173
     case L_JACKET:    return "ジャケットから選ぶ";   // step163
     case L_FOUND:     return "「" + findText() + "」 " + (int)fdHit.size() + "件";
     case L_ARTISTS:   return String("アーティスト ") + (libOk ? (int)libV.nArtists : 0);   // step47
@@ -5749,7 +6235,7 @@ String listTitle() {
 String nowPlayingPath() {
   int idx = curIdx;
   if (idx < 0 || idx >= queue.size()) return String();
-  return queueBase + queue.name(idx);
+  return queueFull(idx);
 }
 
 // step23: バイト数を短く(1.2GB / 345MB / 12KB)
@@ -5812,6 +6298,9 @@ String setValueText(int i) {
     case SET_CASV: return CAS_NAMES[setCasV];   // step167
     case SET_CASF: return CASF_NAMES[setCasF];
     case SET_CASH: return CASH_NAMES[setCasH];
+    case SET_REC: case SET_RECV: case SET_RECG: case SET_RECW: return CAS_NAMES[*setVar(i)];   // step172
+    case SET_RECF: return CASF_NAMES[setRecF];
+    case SET_RECP: return CASH_NAMES[setRecP];
     case SET_BTIO: return BTIO_NAMES[setBtIo];   // step168
     case SET_BTL: return CAS_NAMES[setBtL];
     default:       return autoOffMin() == 0 ? String("しない") : String(autoOffMin()) + "分";
@@ -5952,6 +6441,10 @@ void rowText(int i, String& s, uint16_t& col) {
           s = "リピート"; rowIcon = repeatMode == REP_ONE ? IC_REPEAT1 : IC_REPEAT;
           rowTag = repeatMode == REP_ALL ? "全曲" : repeatMode == REP_ONE ? "1曲" : "しない";
           break;
+        case PR_AB:                    // step171
+          s = "区間リピート"; rowIcon = IC_AB; rowTag = abText();
+          rowTagCol = abSet ? COL_WARN : COL_LABEL;
+          break;
         default:
           s = "スリープタイマー"; rowIcon = IC_MOON; rowTag = sleepText();
           rowTagCol = sleepSel == 0 ? COL_LABEL : COL_WARN;
@@ -5982,7 +6475,8 @@ void rowText(int i, String& s, uint16_t& col) {
                                                  IC_SPEAKER, IC_SPEAKER, IC_SPEAKER, IC_SPEAKER, IC_SPEAKER, IC_WIRED,
                                                  IC_BT, IC_FFWD, IC_FFWD, IC_KEYS, IC_CLOCK, IC_POWER, IC_WIFI, IC_INFO, IC_BARS, IC_BARS, IC_BARS, IC_SCREEN, IC_CLOCK,
                                                  IC_KEYS, IC_KEYS, IC_SUN, IC_SUN, IC_SUN, IC_SUN, IC_CLOCK, IC_CLOCK, IC_CLOCK, IC_SPEAKER,
-                                                 0, 0, IC_BT, IC_KEYS, IC_CASSETTE, IC_PLAY, IC_REWIND, IC_SCREEN, IC_SPEAKER, IC_SPEAKER, IC_BT, IC_BT };   // step168: BT の番号・記録。   // step167: 画面・ゆれ・サー音。step166: カセット。step149: 有線イヤホン。step146: 有線のとき BT(39・40 は step142 から 0 のまま)   // step141: アラーム。step140: LED。step138: 十字キー・戻る・メニュー   // step135: 上に出すもの。step128: 動き   // step99: 絵の広げ方。step98: 画面いっぱいの絵。step94: 下がる速さ   // step85: 電池の記録   // step30: SET_BL〜SET_INFO の順(step64 で並べ替え、step65 で電池、step75 でクロスフェード)
+                                                 0, 0, IC_BT, IC_KEYS, IC_CASSETTE, IC_PLAY, IC_REWIND, IC_SCREEN, IC_SPEAKER, IC_SPEAKER, IC_BT, IC_BT,
+                                                 IC_RECORD, IC_SCREEN, IC_PLAY, IC_REWIND, IC_SPEAKER, IC_SPEAKER };   // step172: レコード。   // step168: BT の番号・記録。   // step167: 画面・ゆれ・サー音。step166: カセット。step149: 有線イヤホン。step146: 有線のとき BT(39・40 は step142 から 0 のまま)   // step141: アラーム。step140: LED。step138: 十字キー・戻る・メニュー   // step135: 上に出すもの。step128: 動き   // step99: 絵の広げ方。step98: 画面いっぱいの絵。step94: 下がる速さ   // step85: 電池の記録   // step30: SET_BL〜SET_INFO の順(step64 で並べ替え、step65 で電池、step75 でクロスフェード)
     rowIcon = SET_ICONS[i];
     switch (i) {
       case SET_BL:   s = "明るさ"; break;
@@ -6031,6 +6525,12 @@ void rowText(int i, String& s, uint16_t& col) {
       case SET_CASV: s = "カセットの画面"; break;   // step167
       case SET_CASF: s = "ゆれ"; break;
       case SET_CASH: s = "サー音"; break;
+      case SET_REC:  s = "レコードモード"; break;   // step172
+      case SET_RECV: s = "レコードの画面"; break;
+      case SET_RECG: s = "回り始め・止まる音"; break;
+      case SET_RECW: s = "手で回す"; break;
+      case SET_RECF: s = "ゆれ"; break;
+      case SET_RECP: s = "プチプチ音"; break;
       case SET_BTIO: s = "番号の決め方"; break;   // step168
       case SET_BTL:  s = "BT の記録"; break;
       case SET_FKEYS: s = "ファンクションキー"; rowTag = SUB_MARK; return;   // step24
@@ -6120,6 +6620,7 @@ void rowText(int i, String& s, uint16_t& col) {
         rowTag = SUB_MARK;
         break;
       }
+      case MENU_LISTEN:  s = "聴いた時間"; rowTag = SUB_MARK; rowIcon = IC_BARS; break;   // step173
       case MENU_SETTINGS: s = "設定"; rowTag = SUB_MARK; rowIcon = IC_GEAR; break;   // step23
       default: s = "電源を切る"; col = COL_CAUTION; rowIcon = IC_POWER; break;
     }
@@ -6227,6 +6728,7 @@ void rowText(int i, String& s, uint16_t& col) {
     s = displayName(queue.name(order[i]));
     rowIcon = IC_NOTE;
     if (i == curPos) { rowIcon = IC_PLAY; col = COL_OK; }
+    else if (queue.kind(order[i]) == K_NEXT) { rowTag = "次に"; rowTagCol = COL_WARN; }   // step170
     return;
   }
   if (listKind == L_PLAYLISTS) {
@@ -6236,9 +6738,10 @@ void rowText(int i, String& s, uint16_t& col) {
     return;
   }
   if (listKind == L_ADDTO) {
-    if (i == 0)      { s = "アラームで鳴らす"; rowIcon = IC_CLOCK; col = COL_WARN; }   // step142
-    else if (i == 1) { s = "＋ 新しいプレイリスト"; col = COL_ACT; }
-    else             { s = displayName(browse.name(i - 2)); rowIcon = IC_PLAYLIST; col = COL_LINK; }
+    if (i == 0)      { s = addNxIdx >= 0 ? "割り込みをやめる" : "次に再生"; rowIcon = addNxIdx >= 0 ? IC_UNDO : IC_PLAY; col = COL_OK; }   // step170
+    else if (i == 1) { s = "アラームで鳴らす"; rowIcon = IC_CLOCK; col = COL_WARN; }   // step142
+    else if (i == 2) { s = "＋ 新しいプレイリスト"; col = COL_ACT; }
+    else             { s = displayName(browse.name(i - 3)); rowIcon = IC_PLAYLIST; col = COL_LINK; }
     return;
   }
   if (listKind == L_PLVIEW) {
@@ -6254,7 +6757,8 @@ void rowText(int i, String& s, uint16_t& col) {
   }
   if (listKind == L_CONFIRM) {
     if (i == 0) { s = (confirmAction == CF_REMOVE ? "外す: " : "削除する: ") + confirmName; col = COL_ERR; }
-    else        { s = "やめる"; }
+    else if (i == 1) { s = "やめる"; }
+    else        { s = "次に再生"; rowIcon = IC_PLAY; col = COL_OK; }   // step170
     return;
   }
   // L_BROWSE
@@ -6564,7 +7068,7 @@ int  animOldRows = 0, animOldRowH = 0;
 
 void animCapture(int dir) {
   animOldOk = false;
-  if (!setAnim || screen != SCR_LIST || pdKey >= 0 || listKind == L_BPM || listKind == L_FIND || listKind == L_JACKET || listCount() == 0) return;
+  if (!setAnim || screen != SCR_LIST || pdKey >= 0 || listKind == L_BPM || listKind == L_FIND || listKind == L_JACKET || listKind == L_LISTEN || listCount() == 0) return;
   animFinish();
   if (!animAlloc(2 * ROWS * ROW_H)) return;
   uint32_t t0 = micros();
@@ -6583,7 +7087,7 @@ void animCapture(int dir) {
 bool animSlideStart() {
   bool ok = animOldOk;
   animOldOk = false;
-  if (!ok || !setAnim || screen != SCR_LIST || pdKey >= 0 || listKind == L_BPM || listKind == L_FIND || listKind == L_JACKET || listCount() == 0) return false;
+  if (!ok || !setAnim || screen != SCR_LIST || pdKey >= 0 || listKind == L_BPM || listKind == L_FIND || listKind == L_JACKET || listKind == L_LISTEN || listCount() == 0) return false;
   if (ROWS != animOldRows || ROW_H != animOldRowH || !anA || !anB) return false;
   int H = ROWS * ROW_H;
   // 一覧の所の外は今まで通りすぐ描く(見出し・すき間・下の余り・スクロールバーの列)
@@ -6669,6 +7173,7 @@ bool toastAnim(const char* msg) {
 void drawListRow(int i) {
   if (listKind == L_FIND) { findDrawCell(i); return; }   // step161
   if (listKind == L_JACKET) { jktDrawCell(i); return; }  // step163
+  if (listKind == L_LISTEN) return;    // step173
   animFinish();                        // step128
   int y = LIST_Y0 + (visRow(i) - listTop) * ROW_H;   // step64: 見出しの分も数える
   if (i == listCursor) drawSetPos();
@@ -6702,6 +7207,7 @@ void drawListRows() {
   animActive = false;                  // step128: 全部描き直すので動きはやめる
   if (listKind == L_FIND) { findDraw(); return; }   // step161
   if (listKind == L_JACKET) { jktDraw(); return; }  // step163
+  if (listKind == L_LISTEN) { stDraw(); return; }   // step173
   for (int r = 0; r < ROWS; r++) {
     int it = visItem(listTop + r);     // step64: 設定は見出しの行が入る
     if (it < 0) drawSecHead(-1 - it, LIST_Y0 + r * ROW_H);
@@ -6812,6 +7318,7 @@ void openList(int kind, int cursor, const char* selectName) {
   String sel = selectName ? selectName : "";   // browse の中を指していても消えないよう先に写す
   screen = SCR_LIST;
   listKind = kind;
+  if (kind != L_LISTEN) stFree();        // step173
   listGeom();                          // step81: BPM の画面は行の所が狭い
   eqEditing = false;                   // step21
   setEditing = false;                  // step23
@@ -6898,6 +7405,7 @@ void enterPlayer() {
   stopSongCount();
   browse.release();
   libFree();                           // step47: 読んでいた目録を返す
+  stFree();                            // step173
   drawStaticParts();
   playerDirty = true;
 }
@@ -6933,11 +7441,108 @@ void startAdd(const String& path, bool isFolder) {
   addIsFolder = isFolder;
   addFromKind = screen == SCR_PLAYER ? -1 : listKind;
   addFromCursor = listCursor;
-  openList(L_ADDTO, 1, nullptr);      // step142: 0 は「アラームで鳴らす」
+  if (addFromKind != L_QUEUE) addNxIdx = -1;             // step170: 「割り込みをやめる」は再生中のリストからだけ
+  openList(L_ADDTO, addFromKind < 0 ? 2 : 0, nullptr);   // step170: 一覧からは「次に再生」、再生画面からは「新しいプレイリスト」に合わせる
+}
+
+// step170: path(先頭 "/"。フォルダなら最後に "/")を今の曲の後に入れて、知らせを出す
+void nxAddPath(const String& path, bool isFolder) {
+  NameList tracks;
+  if (isFolder) {
+    const char* dirs[] = { path.c_str() };
+    collectEntries(dirs, 1, 1 << K_AUDIO, true, tracks);
+  } else {
+    tracks.reserve(path.length() + 1, 1);
+    tracks.add(K_AUDIO, path.c_str() + 1);
+  }
+  const char* why = "";
+  const int all = tracks.size(), n = nxInsert(tracks, why);
+  tracks.release();
+  char msg[48];
+  if (n == 0) snprintf(msg, sizeof(msg), "%s", why);
+  else if (!isFolder) snprintf(msg, sizeof(msg), "次に再生します");
+  else snprintf(msg, sizeof(msg), n < all ? "次に再生(%d曲まで)" : "次に再生(%d曲)", n);
+  showToast(msg);
+}
+
+// step170: 追加先の一番上の行
+void nxPicked() {
+  const int nx = addNxIdx;
+  addNxIdx = -1;
+  browse.release();
+  if (nx >= 0) showToast(nxCancel(nx) ? "やめました" : "やめられませんでした");
+  else nxAddPath(addPath, addIsFolder);
+  returnFromAdd();
+}
+
+// step170: loop から毎回。割り込ませた曲からほかの曲へ移って 1秒たったら、鳴らし終えた分をリストから外す
+void nxTick() {
+  static int seen = -2;
+  static uint32_t seenVer = 0, at = 0;
+  static bool done = false;
+  if (curIdx != seen || queueVersion != seenVer) { seen = curIdx; seenVer = queueVersion; at = millis(); done = false; }
+  if (done || !nxAny || curIdx < 0 || millis() - at < 1000) return;
+  if (switchReq >= 0 || pendingSwitch || muting) return;
+  int dropped = 0;
+  xSemaphoreTake(queueLock, portMAX_DELAY);
+  if (curIdx == seen && !pendingSwitch && !muting) {
+    for (int k = (int)order.size() - 1; k >= 0; k--) {
+      if (queue.kind(order[k]) != K_NEXTED || order[k] == curIdx) continue;
+      order.erase(order.begin() + k);
+      if (k < curPos) curPos = curPos - 1;
+      if (screen == SCR_LIST && listKind == L_QUEUE && k < listCursor) listCursor--;
+      dropped++;
+    }
+    done = true;
+  }
+  xSemaphoreGive(queueLock);
+  if (!dropped) return;
+  Serial.printf("次に再生: 鳴らし終えた %d 曲を外しました(今は %d/%u)\n", dropped, curPos + 1, (unsigned)order.size());
+  if (screen == SCR_LIST && listKind == L_QUEUE) {
+    listCursor = constrain(listCursor, 0, max((int)order.size() - 1, 0));
+    listTop = constrain(visTopFor(listCursor, listTop), 0, max(visCount() - ROWS, 0));
+    if (pdKey < 0) drawListAll();      // プルダウンを開いていれば、閉じたときに描く
+  }
+}
+
+// step170: シリアル nx
+void nxSerial(char* const* w, int n) {
+  const char* why = "";
+  if (n >= 3 && strcmp(w[1], "del") == 0) {
+    int k = atoi(w[2]) - 1;
+    if (k >= 0 && k < (int)order.size()) nxCancel(order[k]);
+  } else if (n >= 2) {
+    String p;
+    bool folder = false;
+    if (strcmp(w[1], "dir") == 0) { p = nowPlayingPath(); p = p.substring(0, p.lastIndexOf('/') + 1); folder = true; }
+    else if (n >= 3 && strcmp(w[1], "cat") == 0) {
+      const bool had = libOk;
+      if (!had) libLoad();
+      uint32_t k = (uint32_t)atoi(w[2]);
+      if (libOk && k < libV.nTracks) p = libTrackPath(k);
+      if (!had) libFree();
+    } else {
+      int k = atoi(w[1]) - 1;
+      if (k >= 0 && k < (int)order.size()) p = queueFull(order[k]);
+    }
+    if (p.length() < 2) { Serial.println("[シリアル] nx [N|cat N|dir|del N]"); return; }
+    NameList tracks;
+    if (folder) {
+      const char* dirs[] = { p.c_str() };
+      collectEntries(dirs, 1, 1 << K_AUDIO, true, tracks);
+    } else tracks.add(K_AUDIO, p.c_str() + 1);
+    if (nxInsert(tracks, why) == 0) Serial.printf("[シリアル] nx: %s\n", why);
+  }
+  Serial.printf("[シリアル] 再生中のリスト %u 曲、今 %d 番目、割り込み=%d、元の曲=%d\n", (unsigned)order.size(), curPos + 1, nxAny, nxAnchor);
+  for (int k = max(curPos - 2, 0); k < (int)order.size() && k < curPos + 8; k++) {
+    const uint8_t kd = queue.kind(order[k]);
+    Serial.printf("  %d: %s%s%s\n", k + 1, k == curPos ? "[今] " : "", kd == K_NEXT ? "[次に] " : kd == K_NEXTED ? "[割り込み] " : "", queue.name(order[k]));
+  }
 }
 
 // 追加を始めた画面へ戻る
 void returnFromAdd() {
+  addNxIdx = -1;                       // step170
   if (addFromKind < 0) enterPlayer();
   else openList(addFromKind, addFromCursor, nullptr);
 }
@@ -6991,6 +7596,7 @@ void openPlView(const String& path) {
 void startConfirm(int action, int idx) {
   confirmAction = action;
   confirmIdx = idx;
+  confirmPath = action == CF_REMOVE ? String("/") + browse.name(idx) : String();   // step170
   confirmName = action == CF_REMOVE ? displayName(browse.name(idx)) : histIs(plPath) ? String("最近・よく聞く曲") : displayName(plPath.c_str());
   openList(L_CONFIRM, 1, nullptr);     // 間違えて決定しないよう「やめる」から
 }
@@ -7027,6 +7633,7 @@ void doConfirm() {
 
 // 再生画面でメニューを長押し: 再生中の曲を追加
 void addNowPlaying() {
+  addNxIdx = -1;                       // step170
   String p = nowPlayingPath();
   if (p.length() == 0) {
     showToast("再生中の曲がありません");
@@ -7373,6 +7980,473 @@ bool histClear() {
   return ok;
 }
 
+// ---------------- step173: 聴いた時間 ----------------
+// 数えた分(stMs)を、行にして stPend へ
+void stCommit() {
+  uint32_t sec = stMs / 1000;
+  if (sec == 0) return;
+  stMs -= sec * 1000;
+  int y = 0, m = 0, d = 0;
+  if (stDay > 0) lt::civil(stDay, y, m, d);
+  char b[64];
+  snprintf(b, sizeof(b), "T\t%d\t%d\t%lu\nA\t%d\t%lu\t", y * 10000 + m * 100 + d, stHour, (unsigned long)sec, y * 100 + m, (unsigned long)sec);
+  if (stPend.length() < 16000) stPend += String(b) + stArt + "\n";
+}
+
+// SD に足す。ほかが SD を使っていれば次の回に(force = 電源を切る前・画面を開くとき)
+void stFlush(bool force) {
+  static uint32_t triedAt = 0;
+  if (!stPend.length() || songCounting || favSdBusy()) return;
+  if (!force && (catState != 0 || millis() - triedAt < 2000)) return;
+  triedAt = millis();
+  loopDid |= LD_TAGS;
+  if (!SD.exists("/.player")) SD.mkdir("/.player");
+  if (!SD.exists(ST_FILE)) {           // まとめて書き直す途中で止まっていたら、先に戻す
+    String tmp = String(ST_FILE) + ".tmp";
+    if (SD.exists(tmp)) SD.rename(tmp, ST_FILE);
+  }
+  File f = SD.open(ST_FILE, FILE_APPEND);
+  bool ok = f && f.write((const uint8_t*)stPend.c_str(), stPend.length()) == stPend.length();
+  if (f) { stBig = f.size() > stCompactAt; f.close(); }
+  if (ok) stPend = "";                 // 書けなければ、次の回にもう一度(stCommit が 16000 字で止める)
+}
+
+// loop から毎回。音が進んでいる間の時間を足す
+void stTick() {
+  static uint32_t last = 0, pb = 0, movedAt = 0, seenTag = UINT32_MAX;
+  uint32_t now = millis(), dt = min(now - last, (uint32_t)3000);
+  last = now;
+  if (rxMode) return;
+  uint32_t p = playedBytes;
+  if (p != pb) { pb = p; movedAt = now; }
+  bool on = !paused && !noPlayable && !casActive && !alRing && now - movedAt < 500;
+  if (on) {
+    int32_t day = 0;
+    int hour = 0;
+    if (rtcValid) { int64_t s = time(nullptr); day = (int32_t)(s / 86400); hour = (int)(s % 86400 / 3600); }
+    if (day != stDay || hour != stHour) { stCommit(); stDay = day; stHour = hour; }
+    if (tagVer != seenTag) {           // 曲が変わった
+      seenTag = tagVer;
+      String a = tagOk && tagInfo ? String(tagInfo->artist) : String();
+      a.replace('\t', ' ');
+      a.replace('\n', ' ');
+      a.replace('\r', ' ');
+      a.trim();
+      if (a != stArt) { stCommit(); stArt = a; }
+    }
+    stMs += dt;
+  }
+  if (stMs >= 300000 || (!on && stMs >= 1000 && now - movedAt > 10000)) stCommit();
+  stFlush(false);
+  if (stBig && paused && now - movedAt > 15000 && !stD && !songCounting && catState == 0 && favSdLock()) {   // 大きくなったらまとめる
+    stBig = false;
+    stLoad();
+    stCompactAt = max((uint32_t)(200 * 1024), stD ? (uint32_t)stD->size * 2 : 0);
+    stFree();
+    favSdUnlock();
+  }
+}
+
+void stFree() {
+  delete stD;
+  stD = nullptr;
+  stAsk = stDemo = false;
+  if (stSpr) { stSpr->deleteSprite(); delete stSpr; stSpr = nullptr; }
+}
+
+bool stSave(const char* file, lt::Data& d) {
+  String tmp = String(file) + ".tmp";
+  std::vector<char, PsAlloc<char>> o;
+  d.text(o);
+  SD.remove(tmp);
+  File f = histOpen(tmp.c_str(), FILE_WRITE);
+  if (!f) return false;
+  bool ok = true;
+  for (size_t k = 0; k < o.size() && ok; k += 16384) {
+    size_t n = min(o.size() - k, (size_t)16384);
+    ok = f.write((const uint8_t*)o.data() + k, n) == n;
+  }
+  f.close();
+  if (!ok) { SD.remove(tmp); return false; }
+  if (SD.exists(file) && !SD.remove(file)) return false;
+  return SD.rename(tmp, file);
+}
+
+// ファイルを読む(無ければ空)。読めなければ false。呼ぶ前に favSdLock
+bool stRead(const char* file, lt::Data& d) {
+  if (!SD.exists(file)) {
+    String tmp = String(file) + ".tmp";
+    if (SD.exists(tmp)) SD.rename(tmp, file);
+  }
+  size_t size = 0, got = 0;
+  File f;
+  if (SD.exists(file)) {
+    f = histOpen(file, FILE_READ);
+    if (!f) return false;
+    size = f.size();
+  }
+  // 中身のほかに、表と書き直す分もいる(PsAlloc は取れないと止まるので、先に見る)
+  if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) > size * 3 + 65536) d.buf = (char*)heap_caps_malloc(size + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  while (d.buf && got < size) {
+    int n = f.read((uint8_t*)d.buf + got, min(size - got, (size_t)16384));
+    if (n <= 0) break;
+    got += n;
+  }
+  if (f) f.close();
+  if (!d.buf || got != size) return false;
+  d.size = size;
+  d.parse();
+  return true;
+}
+
+// 本物の記録を stD へ。行が余っていれば書き直す
+bool stLoad() {
+  uint32_t t0 = millis();
+  delete stD;
+  stD = new lt::Data;
+  if (!stRead(ST_FILE, *stD)) { delete stD; stD = nullptr; return false; }
+  size_t keep = stD->t.size() + stD->a.size();
+  bool tidy = stD->lines > keep + 500, ok = tidy && stSave(ST_FILE, *stD);
+  Serial.printf("聴いた時間: %lu 行(%u バイト)→ %u 行%s、%lu ms\n", (unsigned long)stD->lines, (unsigned)stD->size, (unsigned)keep,
+                !tidy ? "" : ok ? " に書き直し" : " 書き直せません", (unsigned long)(millis() - t0));
+  return true;
+}
+
+bool stOpen() {
+  if (songCounting || !favSdLock()) return false;
+  stCommit();
+  stFlush(true);
+  bool ok = stLoad();
+  favSdUnlock();
+  if (!ok) return false;
+  stView = stPage = 0;
+  stAsk = stDemo = false;
+  openList(L_LISTEN, 0, nullptr);
+  return true;
+}
+
+String stDur(uint32_t sec) {
+  uint32_t m = sec / 60;
+  if (m == 0) return sec ? "1分未満" : "0分";
+  if (m < 60) return String(m) + "分";
+  return String(m / 60) + "時間" + (m % 60 ? String(m % 60) + "分" : String());
+}
+
+int32_t stToday() { return rtcValid ? (int32_t)((int64_t)time(nullptr) / 86400) : 0; }
+
+// もっと前の記録があるか
+bool stOlder() {
+  if (!stD || !rtcValid) return false;
+  int32_t f = stD->first(), d = stToday();
+  if (f == 0) return false;
+  if (stView == ST_DAY) return f < d - 6 - 7 * stPage;
+  if (stView == ST_MON) return lt::monOf(f) < lt::monOf(d) - 11 - 12 * stPage;
+  return lt::monOf(f) < lt::monOf(d) - stPage;
+}
+
+// dx = 画面を替える、dy > 0 = 前へ、決定(ok)= 前へ・無ければ今へ、del = 消すか聞く
+void stKeys(int dx, int dy, bool ok, bool del, bool back) {
+  stEatBack = false;
+  if (!dx && !dy && !ok && !del && !back) return;
+  if (stAsk) {
+    stAsk = false;
+    stEatBack = back;
+    if (ok) {
+      bool done = false;
+      if (stDemo) done = true;
+      else if (!songCounting && favSdLock()) {
+        stPend = "";
+        stMs = 0;
+        SD.remove(String(ST_FILE) + ".tmp");
+        done = !SD.exists(ST_FILE) || SD.remove(ST_FILE);
+        if (done) stLoad();
+        favSdUnlock();
+      }
+      Serial.printf("聴いた時間: 記録を全部消す: %s\n", done ? "OK" : "失敗");
+      showToast(done ? "消しました" : "消せませんでした");
+      stPage = 0;
+      drawListAll();
+      return;
+    }
+  } else if (back) return;             // ふつうの「戻る」(listBack)
+  else if (del) stAsk = true;
+  else if (dx) { stView = (stView + dx + ST_VIEWS) % ST_VIEWS; stPage = 0; }
+  else if (dy > 0) { if (!stOlder()) return; stPage++; }
+  else if (dy < 0) { if (stPage == 0) return; stPage--; }
+  else if (stOlder()) stPage++;
+  else if (stPage) stPage = 0;
+  else return;
+  stDraw();
+}
+
+// 棒グラフ。n 本、cell = 1本の幅、mark = 色を変える棒(-1 なし)。上の線は切りのよい時間
+void stBars(int top, int base, const uint32_t* v, int n, int cell, int bar, int mark) {
+  static const uint16_t NICE[] = { 10, 20, 30, 60, 120, 180, 240, 360, 480, 600, 720, 1200, 1440, 1800, 3000, 4800, 6000, 12000, 18000, 30000, 45000 };
+  uint32_t mx = 0;
+  for (int i = 0; i < n; i++) mx = max(mx, v[i]);
+  uint32_t lim = 45000;
+  for (uint16_t k : NICE) if ((uint32_t)k * 60 >= mx) { lim = k; break; }
+  const int h = base - top, x0 = 120 - n * cell / 2;
+  gx->drawFastHLine(8, top, 224, COL_BARBG);
+  gx->drawFastHLine(8, top + h / 2, 224, COL_BARBG);
+  gx->setFont(&fonts::lgfxJapanGothic_12);
+  gx->setTextColor(COL_LABEL);
+  gx->setTextDatum(top_left);
+  gx->drawString(stDur(lim * 60), 8, top - 14);
+  for (int i = 0; i < n; i++) {
+    int bh = v[i] ? max(2, (int)((uint64_t)v[i] * h / (lim * 60))) : 0;
+    if (bh) gx->fillRect(x0 + i * cell + (cell - bar) / 2, base - bh, bar, bh, i == mark ? COL_ACC : COL_BAR);
+  }
+  gx->drawFastHLine(8, base, 224, COL_LABEL);
+}
+
+void stDraw() {
+  if (!stD) return;
+  const int H = LCD_H - 28;
+  if (!stSpr) {
+    stSpr = new LGFX_Sprite(&lcd);
+    stSpr->setPsram(true);
+    stSpr->setColorDepth(16);
+    if (!stSpr->createSprite(240, H)) { delete stSpr; stSpr = nullptr; Serial.println("聴いた時間: メモリが足りません"); return; }
+  }
+  gx = stSpr;
+  gx->fillScreen(COL_BG);
+  static const char* const WD[7] = { "日", "月", "火", "水", "木", "金", "土" };
+  const int top = 90, base = H - 62;   // グラフの上と下
+  const int32_t today = stToday(), mon = today ? lt::monOf(today) : 0;
+  String range, sub;
+  uint32_t sum = 0;
+  char b[48];
+  if (!today && stView != ST_ART) {
+    range = "時計が合っていません";
+    sum = stD->total();
+    sub = "時計を合わせると、日ごと・月ごとに出ます";
+  } else if (stView == ST_DAY) {
+    int32_t from = today - 6 - 7 * stPage;
+    uint32_t v[7];
+    int y, m, d, y2, m2, d2;
+    lt::civil(from, y, m, d);
+    lt::civil(from + 6, y2, m2, d2);
+    snprintf(b, sizeof(b), "%d/%d 〜 %d/%d", m, d, m2, d2);
+    range = b;
+    for (int i = 0; i < 7; i++) sum += v[i] = stD->range(from + i, from + i + 1);
+    int32_t f = stD->first();
+    int days = f > from ? from + 7 - f : 7;                   // 記録を始めた日から数える
+    sub = "1日平均 " + stDur(sum / max(days, 1));
+    if (stPage == 0) sub += "  今日 " + stDur(v[6]);
+    stBars(top, base, v, 7, 32, 20, stPage == 0 ? 6 : -1);
+    gx->setTextDatum(top_center);
+    for (int i = 0; i < 7; i++) {
+      lt::civil(from + i, y, m, d);
+      int wd = lt::weekday(from + i);
+      gx->setTextColor(stPage == 0 && i == 6 ? COL_TEXT : COL_LABEL);
+      gx->drawString(String(d), 24 + i * 32, base + 4);
+      gx->drawString(WD[wd], 24 + i * 32, base + 18);
+    }
+  } else if (stView == ST_MON) {
+    int32_t from = mon - 11 - 12 * stPage;
+    uint32_t v[12];
+    snprintf(b, sizeof(b), "%d年%d月 〜 %d年%d月", (int)(from / 12), (int)(from % 12 + 1), (int)((from + 11) / 12), (int)((from + 11) % 12 + 1));
+    range = b;
+    for (int i = 0; i < 12; i++) sum += v[i] = stD->range(lt::monStart(from + i), lt::monStart(from + i + 1));
+    sub = "これまでの合計 " + stDur(stD->total());
+    stBars(top, base, v, 12, 18, 12, stPage == 0 ? 11 : -1);
+    gx->setTextDatum(top_center);
+    for (int i = 0; i < 12; i++) {
+      gx->setTextColor(stPage == 0 && i == 11 ? COL_TEXT : COL_LABEL);
+      gx->drawString(String((int)((from + i) % 12 + 1)), 21 + i * 18, base + 4);
+    }
+    gx->setTextDatum(top_right);
+    gx->setTextColor(COL_LABEL);
+    gx->drawString("月", 232, base + 18);
+  } else {
+    int32_t mo = mon - stPage;
+    if (today) { snprintf(b, sizeof(b), "%d年%d月", (int)(mo / 12), (int)(mo % 12 + 1)); range = b; }
+    else range = "これまで全部";
+    if (stView == ST_HOUR) {
+      uint32_t v[24];
+      int best = 0;
+      stD->hours(lt::monStart(mo), lt::monStart(mo + 1), v);
+      for (int i = 0; i < 24; i++) { sum += v[i]; if (v[i] > v[best]) best = i; }
+      if (sum) sub = String("いちばん聴くのは ") + best + "時台";
+      stBars(top, base, v, 24, 9, 7, sum ? best : -1);
+      gx->setTextColor(COL_LABEL);
+      for (int i = 0; i <= 24; i += 6) {
+        gx->setTextDatum(i == 0 ? top_left : i == 24 ? top_right : top_center);
+        gx->drawString(String(i) + (i == 24 ? "時" : ""), 12 + i * 9, base + 4);
+      }
+    } else {
+      std::vector<lt::A, PsAlloc<lt::A>> v;
+      stD->artists(today ? mo : -1, v);
+      for (size_t i = 0; i < v.size(); i++) sum += v[i].sec;
+      sub = v.size() ? String((unsigned)v.size()) + "組" : String();
+      lcd.setFont(&fonts::lgfxJapanGothic_12);                // fitEllipsis が字の幅を見る
+      gx->setFont(&fonts::lgfxJapanGothic_12);
+      for (int i = 0, y = 78; i < (int)v.size() && y + 26 <= H - 24; i++, y += 27) {
+        String dur = stDur(v[i].sec);
+        const char* nm = stD->buf + v[i].name;
+        int w = lcd.textWidth(dur);
+        gx->setTextDatum(top_left);
+        gx->setTextColor(COL_TEXT);
+        gx->drawString(fitEllipsis(String(i + 1) + " " + (*nm ? glyphFix(nm) : String("(タグなし)")), 216 - w), 8, y);
+        gx->setTextDatum(top_right);
+        gx->setTextColor(COL_LABEL);
+        gx->drawString(dur, 232, y);
+        gx->fillRect(8, y + 16, 224, 5, COL_BARBG);
+        gx->fillRect(8, y + 16, max(2, (int)((uint64_t)v[i].sec * 224 / v[0].sec)), 5, i ? COL_BAR : COL_ACC);
+      }
+    }
+  }
+  // 上の 3行: 期間・合計・ひとこと
+  gx->setTextDatum(top_center);
+  gx->setFont(&fonts::lgfxJapanGothic_16);
+  gx->setTextColor(COL_LABEL);
+  gx->drawString(range, 120, 4);
+  if (stOlder()) gx->fillTriangle(8, 16, 20, 16, 14, 7, COL_LINK);          // ▲ 前がある
+  if (stPage > 0) gx->fillTriangle(220, 7, 232, 7, 226, 16, COL_LINK);      // ▼ 新しい方へ
+  gx->setFont(&fonts::lgfxJapanGothic_24);
+  gx->setTextColor(COL_TEXT);
+  gx->drawString(stDur(sum), 120, 24);
+  gx->setFont(&fonts::lgfxJapanGothic_12);
+  gx->setTextColor(COL_LABEL);
+  gx->drawString(sub, 120, 53);
+  if (sum == 0) gx->drawString(stD->total() ? "この間の記録はありません" : "曲を聴くと、ここに出ます", 120, (top + base) / 2 - 6);
+  // 下: 画面の名前
+  static const char* const TAB[ST_VIEWS] = { "日", "月", "時間帯", "アーティスト" };
+  static const uint8_t TX[ST_VIEWS] = { 4, 44, 84, 144 }, TW[ST_VIEWS] = { 36, 36, 56, 92 };
+  gx->setTextDatum(middle_center);
+  for (int i = 0; i < ST_VIEWS; i++) {
+    bool on = i == stView;
+    gx->fillRoundRect(TX[i], H - 21, TW[i], 19, 4, on ? COL_SEL : COL_BARBG);
+    gx->setTextColor(on ? onBg(COL_TEXT, COL_SEL) : COL_LABEL);
+    gx->drawString(TAB[i], TX[i] + TW[i] / 2, H - 11);
+  }
+  if (stAsk) {
+    gx->fillRoundRect(14, H / 2 - 38, 212, 76, 6, COL_BG);
+    gx->drawRoundRect(14, H / 2 - 38, 212, 76, 6, COL_CAUTION);
+    gx->setFont(&fonts::lgfxJapanGothic_16);
+    gx->setTextColor(COL_TEXT);
+    gx->drawString("記録を全部消しますか?", 120, H / 2 - 16);
+    gx->setFont(&fonts::lgfxJapanGothic_12);
+    gx->setTextColor(COL_LABEL);
+    gx->drawString("決定: 消す   戻る: やめる", 120, H / 2 + 14);
+  }
+  gx = &lcd;
+  stSpr->pushSprite(&lcd, 0, 28);
+}
+
+// 作り物の記録(画面の見本用。SD には書かない)
+void stMakeDemo(std::vector<char, PsAlloc<char>>& o) {
+  static const char* const NAME[] = { "見本バンド", "Sample Artist", "サンプル楽団", "テスト太郎", "Example Trio", "とても長い名前のアーティストの見本その一", "", "歌う人", "Demo & The Players", "十番目" };
+  int32_t day = rtcValid ? stToday() : lt::daysOf(2027, 1, 2);
+  char b[96];
+  for (int i = 0; i < 500; i++) {      // 500日分
+    int y, m, d;
+    lt::civil(day - i, y, m, d);
+    for (int k = 0; k < 3; k++) {
+      static const uint8_t HH[] = { 7, 8, 12, 18, 21, 22, 23 };
+      int h = HH[(i * 5 + k * 3) % 7], s = (i * 37 + k * 911) % 41 * 60 + 7;
+      if ((i * 7 + k) % 9 == 0) continue;
+      int n = snprintf(b, sizeof(b), "T\t%d\t%d\t%d\nA\t%d\t%d\t%s\n", y * 10000 + m * 100 + d, h, s, y * 100 + m, s, NAME[(i * i + k) % 10]);
+      o.insert(o.end(), b, b + n);
+    }
+  }
+}
+
+// 仮の記録(別のファイル)で、読む・足す・書き直すを確かめる。本物の記録は触らない
+void stTest() {
+  const char* F = "/.player/listentest.txt";
+  if (songCounting || !favSdLock()) { Serial.println("[試験] SD を使っています"); return; }
+  int bad = 0;
+  auto ck = [&](bool ok, const char* what) { if (!ok) { bad++; Serial.printf("[試験] ちがう: %s\n", what); } };
+  for (int32_t z = lt::daysOf(2000, 1, 1); z <= lt::daysOf(2099, 12, 31); z++) {
+    int y, m, d;
+    lt::civil(z, y, m, d);
+    if (lt::daysOf(y, m, d) != z || lt::weekday(z) != rv::weekday(y, m, d) || lt::monStart(lt::monOf(z)) != z - d + 1) { ck(false, "日付の計算"); break; }
+  }
+  std::vector<char, PsAlloc<char>> o;
+  const char* fix = "T\t20270102\t22\t100\nT\t20270102\t22\t50\nT\t20270102\t7\t30\nT\t20261231\t23\t1000\nT\t0\t0\t7\n"
+                    "A\t202701\t180\tあ い\nA\t202612\t1000\tB\r\nA\t202701\t5\tB\nA\t0\t7\t\nA\t202701\t1\tあ い\n"
+                    "x\nT\t20271301\t1\t5\nT\t20270102\t24\t5\nT\t20270102\t1\t0\nT\t20270102\t1\nA\t202701\t5\nA\t202701\t5\tA\t2\nT\t2027A\t202701\t3\tC\n\nT\t20270102\t1\t99";
+  o.insert(o.end(), fix, fix + strlen(fix));
+  for (int pass = 0; pass < 2; pass++) {
+    SD.remove(F);
+    File f = histOpen(F, FILE_WRITE);
+    ck(f && f.write((const uint8_t*)o.data(), o.size()) == o.size(), "仮の記録を書く");
+    if (f) f.close();
+    lt::Data d;
+    ck(stRead(F, d), "読む");
+    int32_t j2 = lt::daysOf(2027, 1, 2), j = 2027 * 12;
+    uint32_t h[24];
+    std::vector<lt::A, PsAlloc<lt::A>> v;
+    ck(d.t.size() == 4 && d.a.size() == 4, "行の数");
+    ck(d.total() == 1187 && d.range(j2, j2 + 1) == 180 && d.range(lt::monStart(j - 1), lt::monStart(j)) == 1000, "合計");
+    ck(d.first() == lt::daysOf(2026, 12, 31), "一番古い日");
+    d.hours(lt::monStart(j), lt::monStart(j + 1), h);
+    ck(h[22] == 150 && h[7] == 30 && h[1] == 0 && h[23] == 0, "時間帯");
+    d.artists(j, v);
+    ck(v.size() == 2 && v[0].sec == 181 && !strcmp(d.buf + v[0].name, "あ い") && v[1].sec == 5, "アーティスト");
+    d.artists(-1, v);
+    ck(v.size() == 3 && v[0].sec == 1005 && !strcmp(d.buf + v[0].name, "B"), "アーティスト(全部)");
+    o.clear();
+    d.text(o);                         // 2回目は、書き直したもので同じ答えになるか
+  }
+  o.clear();
+  o.reserve(400 * 1024);
+  for (int i = 0; i < 4; i++) stMakeDemo(o);                  // 大きい記録(まとめる目安の 200KB より大きく)の時間
+  uint32_t t0 = millis(), t1, t2;
+  SD.remove(F);
+  File f = histOpen(F, FILE_WRITE);
+  ck(f && f.write((const uint8_t*)o.data(), o.size()) == o.size(), "大きい記録を書く");
+  if (f) f.close();
+  lt::Data d;
+  t0 = millis();
+  ck(stRead(F, d), "大きい記録を読む");
+  t1 = millis();
+  ck(stSave(F, d), "まとめて書く");
+  t2 = millis();
+  uint32_t sum = d.total();
+  lt::Data e;
+  ck(stRead(F, e) && e.total() == sum && e.lines == d.t.size() + d.a.size() && e.t.size() == d.t.size() && e.a.size() == d.a.size(), "書き直したものを読む");
+  SD.remove(F);
+  favSdUnlock();
+  Serial.printf("[試験] 聴いた時間: %s(ちがう所 %d)。%u バイト・%lu 行 → %u 行: 読む %lu ms、書き直す %lu ms\n", bad ? "不合格" : "合格", bad, (unsigned)o.size(),
+                (unsigned long)d.lines, (unsigned)(d.t.size() + d.a.size()), (unsigned long)(t1 - t0), (unsigned long)(t2 - t1));
+}
+
+void stSerial(const char* a) {
+  if (strcmp(a, "test") == 0) { stTest(); return; }
+  if (strcmp(a, "open") == 0) { if (!stOpen()) Serial.println("[シリアル] SD を使っています"); }
+  else if (strcmp(a, "flush") == 0) { stCommit(); stFlush(true); }
+  else if (strcmp(a, "demo") == 0) {
+    std::vector<char, PsAlloc<char>> o;
+    stMakeDemo(o);
+    stFree();
+    stD = new lt::Data;
+    stD->buf = (char*)heap_caps_malloc(o.size() + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!stD->buf) { stFree(); return; }
+    memcpy(stD->buf, o.data(), o.size());
+    stD->size = o.size();
+    stD->parse();
+    stView = stPage = 0;
+    stDemo = true;
+    openList(L_LISTEN, 0, nullptr);
+  } else if (strcmp(a, "shot") == 0) {
+    if (!stSpr) { Serial.println("[写し] 聴いた時間の画面を出してから"); return; }
+    LGFX_Sprite s(&lcd);
+    s.setPsram(true);
+    s.setColorDepth(16);
+    if (!s.createSprite(240, LCD_H)) return;
+    s.fillSprite(COL_BG);
+    stSpr->pushSprite(&s, 0, 28);
+    shotDump(&s);
+    s.deleteSprite();
+    return;
+  }
+  Serial.printf("[シリアル] 聴いた時間: まだ行にしていない %lu.%lu秒(日 %ld 時 %d「%s」)、まだ書いていない %u バイト、画面 %d 前 %d\n", (unsigned long)(stMs / 1000), (unsigned long)(stMs % 1000 / 100),
+                (long)stDay, stHour, stArt.c_str(), (unsigned)stPend.length(), stD ? stView : -1, stPage);
+}
+
 // シリアル histtest: 仮の記録(別のファイル)で、足し合わせ・順番・書き直しを確かめて時間を測る。本物の記録は触らない
 void histTest() {
   const char* T = "/.player/histtest.txt";
@@ -7447,6 +8521,8 @@ void listSelect() {
       openList(L_SOUND, 0, nullptr);
     } else if (i == MENU_BT) {
       openList(L_BTDEV, 0, nullptr);
+    } else if (i == MENU_LISTEN) {
+      if (!stOpen()) { showToast("もう一度押してください"); drawListAll(); }   // step173
     } else if (i == MENU_SETTINGS) {
       setGroup = GS_TOP;               // step89: 設定の一番上(グループの一覧)
       openList(L_SETTINGS, 0, nullptr);  // step23
@@ -7529,6 +8605,7 @@ void listSelect() {
     } else if (id >= SE_PLAY) {        // step90: 前のメニューの行と同じ(決定で次の値へ)
       if (id == SE_PLAY + PR_SHUF)     setShuffle(!shuffleOn);
       else if (id == SE_PLAY + PR_REP) repeatMode = (repeatMode + 1) % 3;
+      else if (id == SE_PLAY + PR_AB) { String m; if (!abPress(m)) fkNotice(m); }   // step171
       else                             sleepSet(sleepSel + 1);   // step26: 次の時間へ(変えたときから数え直す)
       drawListRow(i);
     } else if (id >= SE_INFO) {
@@ -7629,8 +8706,9 @@ void listSelect() {
   } else if (listKind == L_PLAYLISTS) {
     playM3u(String("/") + browse.name(i));
   } else if (listKind == L_ADDTO) {
-    if (i == 0) alSetPick();             // step142
-    else doAdd(i == 1 ? String() : String("/") + browse.name(i - 2));
+    if (i == 0) nxPicked();              // step170
+    else if (i == 1) alSetPick();        // step142
+    else doAdd(i == 2 ? String() : String("/") + browse.name(i - 3));
   } else if (listKind == L_PLVIEW) {
     if (i == n - 1) {
       startConfirm(CF_DELETE, -1);
@@ -7645,9 +8723,14 @@ void listSelect() {
     }
   } else if (listKind == L_CONFIRM) {
     if (i == 0) doConfirm();
-    else backToPlView();
+    else {
+      if (i == 2) nxAddPath(confirmPath, false);   // step170
+      backToPlView();
+    }
   } else if (listKind == L_BTDEV) {
     btSelect(i);
+  } else if (listKind == L_LISTEN) {   // step173: ボタンは loop の stKeys が先に使う
+    return;
   } else if (listKind == L_FIND) {     // step161
     findSelect(i);
   } else if (listKind == L_JACKET) {   // step163: そのアルバムの曲へ
@@ -7695,6 +8778,7 @@ void listLongSelect() {
     int id = setRowId(i);
     if (id == SE_PLAY + PR_SHUF) { if (shuffleOn) setShuffle(false); }
     else if (id == SE_PLAY + PR_REP) repeatMode = START_REPEAT;
+    else if (id == SE_PLAY + PR_AB) abClear();   // step171
     else if (sleepSel != 0) sleepSet(0);
     drawListRow(i);
     return;
@@ -7767,6 +8851,7 @@ void listLongSelect() {
     return;
   }
   if (listKind == L_JACKET) { jktRedoOne(i); return; }   // step163: 絵を読み直す
+  if (listKind == L_LISTEN) return;    // step173
   if (listKind == L_FIND) {            // step161: 見つかったものを出す
     if (fdQn > 0) openList(L_FOUND, 0, nullptr);
     return;
@@ -7785,8 +8870,12 @@ void listLongSelect() {
     if (k == K_DIR)       startAdd(path + "/", true);
     else if (k == K_LIST) openPlView(path);
     else                  startAdd(path, false);
+  } else if (listKind == L_TRACKS) {   // step170: アルバムの曲も(「頭から」の行は何もしない)
+    cat::Album al;
+    if (i > 0 && libOk && cat::album(libV, libAlbum, al)) startAdd(libTrackPath(al.firstTrack + i - 1), false);
   } else if (listKind == L_QUEUE) {
-    startAdd(queueBase + queue.name(order[i]), false);
+    addNxIdx = queue.kind(order[i]) == K_NEXT ? order[i] : -1;   // step170
+    startAdd(queueFull(order[i]), false);
   } else if (listKind == L_PLAYLISTS) {
     openPlView(String("/") + browse.name(i));
   } else if (listKind == L_PLVIEW) {
@@ -7890,6 +8979,8 @@ void listBack() {
     backToPlView();
   } else if (listKind == L_MENU) {
     enterPlayer();
+  } else if (listKind == L_LISTEN) {   // step173
+    openList(L_MENU, MENU_LISTEN, nullptr);
   } else if (listKind == L_SONGS) {
     openList(L_MENU, MENU_SONGS, nullptr);
   } else if (listKind == L_SOUND) {
@@ -8087,7 +9178,77 @@ uint32_t pdSignature() {
          ((uint32_t)(pitchSemi + 8) << 12) | ((uint32_t)eqPreset << 17) |
          ((uint32_t)sleepSel << 20) ^ (sleepShownNum() << 24) ^   // step26: タイマーの残り(出している数が変わったら)
          ((uint32_t)dispMode << 28) ^                            // step33: 時間の所に出すもの
-         (favNow == 1 ? 1u << 31 : 0u) ^ (setCas ? 0x00A50000u : 0u);   // step158、step166
+         (favNow == 1 ? 1u << 31 : 0u) ^ (setCas ? 0x00A50000u : 0u) ^ (setRec ? 0x005A0000u : 0u) ^ (abVer * 2654435761u);   // step158、step166、step171
+}
+
+// ---------------- step171: 区間リピート(loop 側) ----------------
+String abTime(uint32_t b) {
+  char s[16];
+  uint32_t v = b / BYTES_PER_SEC;
+  snprintf(s, sizeof(s), "%lu:%02lu", (unsigned long)(v / 60), (unsigned long)(v % 60));
+  return s;
+}
+String abText() { return abOn ? abTime(abA) + "〜" + abTime(abB) : abSet ? abTime(abA) + "〜" : String("オフ"); }
+
+// 区間を決めて、A から鳴らす
+void abStart(uint32_t a, uint32_t b) {
+  abA = a;
+  abB = b;
+  abLaps = 0;
+  abSet = true;
+  abToA = true;
+  abOn = true;
+  seekReq = -1;                        // 今の位置が B をすぎているので、A へ(seekBy)
+  abVer = abVer + 1;
+  Serial.printf("区間リピート: %.2f〜%.2f秒\n", a / (float)BYTES_PER_SEC, b / (float)BYTES_PER_SEC);
+}
+
+// 1回押すごとに A → B → やめる。できなければ false と理由
+bool abPress(String& m) {
+  if (noPlayable || curIdx < 0 || totalPcm == 0) { m = "再生中の曲がありません"; return false; }
+  if (abOn) {
+    abClear();
+    Serial.printf("区間リピート: やめました(%lu回 戻った)\n", (unsigned long)abLaps);
+    return true;
+  }
+  if (pendingSwitch && !abSet) { m = "曲の変わり目です"; return false; }   // もう次の曲を開いている
+  uint32_t p = playedBytes;
+  if (!paused) {                       // 聞こえている所は、出した所より少し前
+    uint32_t back = (uint32_t)((outputMode == OUT_BT ? 0.18f : 0.03f) * BYTES_PER_SEC * playSpeed / 100) + (abSet ? 0 : AB_BACK);
+    p = p > back ? p - back : 0;
+  }
+  p &= ~3UL;
+  if (!abSet) {
+    if (p < BYTES_PER_SEC / 2) p = 0;  // 頭の近く = 曲の頭から
+    abA = p;
+    abFind(p);
+    abSet = true;
+    abVer = abVer + 1;
+    Serial.printf("区間リピート: A = %.2f秒(MP3 の読み始め %ld、%.2f秒)\n", p / (float)BYTES_PER_SEC, (long)abAOff, abALabel / (float)BYTES_PER_SEC);
+    return true;
+  }
+  uint32_t a = abA;
+  if ((p > a ? p - a : a - p) < AB_MIN) { m = "短すぎます(1秒から)"; return false; }
+  if (p < a) { abFind(p); uint32_t x = a; a = p; p = x; }   // A より前で押した: 入れ替える
+  abStart(a, p);
+  return true;
+}
+
+void abSerial(char** w, int n) {
+  if (n >= 3) {
+    uint32_t a = (uint32_t)(atof(w[1]) * 44100) * 4, b = (uint32_t)(atof(w[2]) * 44100) * 4;
+    if (pendingSwitch || noPlayable || b < a + AB_MIN || b > totalPcm) { Serial.println("[シリアル] ab 始まり 終わり(秒。1秒以上、曲の中)"); return; }
+    abAOff = AB_NONE;
+    abStart(a, b);
+  } else if (n == 2 && strcmp(w[1], "off") == 0) {
+    abClear();
+  } else if (n == 2 && strcmp(w[1], "press") == 0) {
+    String m;
+    if (!abPress(m)) Serial.printf("[シリアル] %s\n", m.c_str());
+  }
+  Serial.printf("[シリアル] 区間リピート: %s  A=%.3f B=%.3f 秒  戻った %lu回  今 %.3f秒  積んだ所 %.3f秒  underrun=%lu\n", abText().c_str(),
+                abA / (float)BYTES_PER_SEC, abB / (float)BYTES_PER_SEC, (unsigned long)abLaps, playedBytes / (float)BYTES_PER_SEC,
+                readPcm / (float)BYTES_PER_SEC, (unsigned long)underruns);
 }
 
 // 今の値つきの名前(プルダウンの行・知らせに出す)
@@ -8104,8 +9265,11 @@ String actionText(int a) {
     case FA_SLEEP:  return "タイマー: " + sleepText();   // step26
     case FA_FAV:    return favNow == 1 ? "お気に入り: 入" : "お気に入り: なし";   // step158
     case FA_CASS:   return setCas ? "カセット: オン" : "カセット: オフ";   // step166
+    case FA_REC:    return setRec ? "レコード: オン" : "レコード: オフ";   // step172
+    case FA_AB:     return "区間: " + abText();   // step171
     case FA_DISPLAY:                                       // step33: 時間の所に出すもの
       if (casViewOn()) return String("表示: ") + DM_NAMES[dispMode] + "(カセット中)";   // step167: 今は出ない
+      if (recViewOn()) return String("表示: ") + DM_NAMES[dispMode] + "(レコード中)";   // step172
       return String("表示: ") + DM_NAMES[dispMode] + ((dispMode == DM_LYRICS && lyCount == 0) ||
              (dispMode == DM_ART && artIdx == curIdx && artQVer == queueVersion && !artReady) ? "(この曲は無し)" : "");
     default:        return faName(a);   // step27
@@ -8390,9 +9554,23 @@ bool runAction(int a) {
       break;
     case FA_CASS:                                       // step166(覚えておく)
       setCas = !setCas;
+      modeExcl(false);                 // step172
       setDirty = true;
       saveSettings();
       break;
+    case FA_REC:                                        // step172(覚えておく)
+      setRec = !setRec;
+      modeExcl(true);
+      setDirty = true;
+      saveSettings();
+      break;
+    case FA_AB: {                                       // step171
+      String m;
+      if (abPress(m)) break;
+      closePulldown();
+      fkNotice(m);
+      return true;
+    }
     case FA_FAV: {                                      // step158
       String m;
       bool ok = favToggle(m);
@@ -10978,6 +12156,7 @@ bool lyShown() { return dispMode == DM_LYRICS && lyCount > 0; }
 // step33: 時間の所に今出しているもの(DM_xxx)。歌詞を選んでいても、その曲に歌詞が無ければ時間
 int areaMode() {
   if (casViewOn()) return DM_CASS;     // step167
+  if (recViewOn()) return DM_REC;      // step172
   if (dispMode == DM_LYRICS) return lyCount > 0 ? DM_LYRICS : DM_TIME;
   if (dispMode == DM_ART)              // step58: 絵が無い曲・読んでいる間は時間。step59: 小さく出すときだけ DM_ART
     return artReady && setArtV == ART_V_SMALL && artSprSize == artWantSize() ? DM_ART : DM_TIME;
@@ -11345,7 +12524,7 @@ void drawTimeSmall(uint32_t sec, uint32_t totalSec) {
   lcd.setFont(&fonts::Font2);
   lcd.setTextDatum(top_right);
   lcd.setTextColor(COL_LABEL, COL_BG);
-  if (casViewOn()) {                   // step167: カセットの下の真ん中
+  if (casViewOn() || recViewOn()) {    // step167: カセットの下の真ん中。step172: レコードも
     gx->setFont(&fonts::Font2);
     gx->setTextDatum(top_center);
     gx->setTextColor(COL_LABEL, COL_BG);
@@ -13557,8 +14736,18 @@ bool openTrack(const String& path) {
   rateDirty = true;                    // step19: 曲の周波数で vr の割合が変わる
   audioFile.seek(dataStart);
   readPcm = 0;                         // step75
+  abRingClear();                       // step171
+  abHit = false;
+  abSkipTo = 0;
+  abFadeIn = AB_FADE;
   xfSkipTrack = false;
   return true;
+}
+
+// step171: 読む位置を変えた(seekKeep なら、画面の位置はバッファを出し終えるまで前のまま)
+void seekSet(uint32_t v) {
+  readPcm = v;
+  if (!seekKeep) playedBytes = v;
 }
 
 // 開いた曲の途中(PCMにして pcm バイト目)から読むようにする。残りの音声データのバイト数を返す(読み込みタスクから呼ぶ)
@@ -13567,6 +14756,7 @@ bool openTrack(const String& path) {
 uint32_t seekToPcm(uint32_t pcm) {
   if (pcm == 0 || totalPcm == 0 || pcm >= totalPcm) return dataSize;
   ldStop();                            // step95: 途中から: 測らない
+  if (!seekKeep) abRingClear();        // step171: 割合で飛ぶと、曲の位置の数え方が少しずれる
   if (curIsFlac) {                     // step63: 目的のサンプルを含むフレームを探して、前の分は捨てる(ずれない)
     uint32_t frames = pcm / 4;
     uint64_t inF = inFramesOf(frames);   // step115
@@ -13576,9 +14766,8 @@ uint32_t seekToPcm(uint32_t pcm) {
     rateReset();                       // step115
     ts::reset();
     vr::reset();
-    playedBytes = ok ? frames * 4 : 0;
-    readPcm = playedBytes;             // step75
-    if (!casActive) Serial.printf("%lu秒から再生します(FLAC)\n", (unsigned long)(playedBytes / BYTES_PER_SEC));
+    seekSet(ok ? frames * 4 : 0);      // step171
+    if (!casActive && !seekKeep) Serial.printf("%lu秒から再生します(FLAC)\n", (unsigned long)(playedBytes / BYTES_PER_SEC));
     return dataSize;
   }
   if (curIsM4a) {                      // step97: 1つ前のかたまりからデコードして、目的のサンプルまで捨てる(ずれない)
@@ -13588,10 +14777,9 @@ uint32_t seekToPcm(uint32_t pcm) {
     rateReset();                       // step115
     ts::reset();
     vr::reset();
-    playedBytes = ok ? frames * 4 : 0;
+    seekSet(ok ? frames * 4 : 0);      // step171
     if (!ok) m4aDec.rewind();
-    readPcm = playedBytes;
-    if (!casActive) Serial.printf("%lu秒から再生します(M4A)\n", (unsigned long)(playedBytes / BYTES_PER_SEC));
+    if (!casActive && !seekKeep) Serial.printf("%lu秒から再生します(M4A)\n", (unsigned long)(playedBytes / BYTES_PER_SEC));
     return dataSize;
   }
   if (curIsOgg) {                      // step106: stb_vorbis がページを探して、目的のサンプルまで捨てる(ずれない)。step107: Opus は ogg.cpp が 80ms 前のページから
@@ -13602,9 +14790,8 @@ uint32_t seekToPcm(uint32_t pcm) {
     rateReset();                       // step115
     ts::reset();
     vr::reset();
-    playedBytes = ok ? frames * 4 : 0;
-    readPcm = playedBytes;
-    if (!casActive) Serial.printf("%lu秒から再生します(Ogg %s、%lums%s)\n", (unsigned long)(playedBytes / BYTES_PER_SEC), ogv::codecName(oggDec.codec()), (unsigned long)(millis() - t0),
+    seekSet(ok ? frames * 4 : 0);      // step171
+    if (!casActive && !seekKeep) Serial.printf("%lu秒から再生します(Ogg %s、%lums%s)\n", (unsigned long)(playedBytes / BYTES_PER_SEC), ogv::codecName(oggDec.codec()), (unsigned long)(millis() - t0),
                   ok ? "" : "。飛べなかったので頭から");
     return dataSize;
   }
@@ -13623,10 +14810,49 @@ uint32_t seekToPcm(uint32_t pcm) {
   vr::reset();                         // step19
   if (off >= dataSize) return dataSize;
   audioFile.seek(dataStart + off);
-  playedBytes = pcm;
-  readPcm = pcm;                       // step75
-  if (!casActive) Serial.printf("%lu秒から再生します\n", (unsigned long)(pcm / BYTES_PER_SEC));
+  seekSet(pcm);                        // step171
+  if (!casActive && !seekKeep) Serial.printf("%lu秒から再生します\n", (unsigned long)(pcm / BYTES_PER_SEC));
   return dataSize - off;
+}
+
+// step171: 曲の頭から読むようにする(seekBy と区間リピートで使う)
+uint32_t seekHead() {
+  if (curIsMp3) mp3Restart(mp3OpenSkip);   // step42: 曲を開いたときと同じ(今までは何も捨てず、頭の詰め物の無音が鳴っていた)
+  if (curIsFlac) { flacDec.rewind(); flacSkip = 0; }   // step63
+  if (curIsM4a) m4aDec.rewind();       // step97
+  if (curIsOgg) oggDec.rewind();       // step106
+  rateReset();                         // step115
+  ts::reset();
+  vr::reset();
+  audioFile.seek(dataStart);
+  seekSet(0);
+  xfSkipTrack = false;
+  return dataSize;
+}
+
+// step171: 区間の A から読むようにする
+uint32_t abSeekA() {
+  const uint32_t a = abA;
+  uint32_t r;
+  ldStop();
+  if (a == 0) {
+    r = seekHead();
+  } else if (curIsMp3 && abAOff != AB_NONE) {
+    mp3Restart(MP3_SKIP_FRAMES * MP3_SAMPLES_PER_FRAME);
+    rateReset();
+    ts::reset();
+    vr::reset();
+    audioFile.seek(dataStart + abAOff);
+    r = dataSize - abAOff;
+    if (!seekKeep) playedBytes = a;
+    readPcm = abALabel;
+  } else {
+    r = seekToPcm(a);
+  }
+  abSkipTo = a;
+  abHit = false;
+  abFadeIn = 0;
+  return r;
 }
 
 // step24: 今の曲の中を sec 秒だけ飛ぶ(読み込みタスクから呼ぶ)。残りの音声データのバイト数を返す。
@@ -13642,23 +14868,21 @@ uint32_t seekBy(int sec, uint32_t remaining) {
   boundaryLeft = 0;
   ldStop();                            // step95: 飛んだ曲は測らない(頭へ戻ったときは下で測り直す)
   int64_t target = (int64_t)playedBytes + (int64_t)sec * BYTES_PER_SEC;
-  if (target >= (int64_t)totalPcm) {
+  // step171: 区間リピートの間は、区間の外へ飛んだら A へ
+  const bool toA = (abToA && abSet) || (abOn && !sleepAtTrackEnd && (target < (int64_t)abA || target >= (int64_t)abB));
+  abToA = false;
+  abHit = false;
+  abSkipTo = 0;
+  abFadeIn = AB_FADE;
+  if (toA) {
+    remaining = abSeekA();
+  } else if (target >= (int64_t)totalPcm) {
     remaining = 0;                     // 曲の終わりを越えた: 次の曲へ(リピートの設定に従う)
     Serial.println("飛ぶ: 曲の終わりへ");
   } else if (target < BYTES_PER_SEC / 2) {
     // 曲の頭へ(seekToPcm は 0 を「飛ばない」として扱うので、ここで戻す)
-    if (curIsMp3) mp3Restart(mp3OpenSkip);   // step42: 曲を開いたときと同じ(今までは何も捨てず、頭の詰め物の無音が鳴っていた)
-    if (curIsFlac) { flacDec.rewind(); flacSkip = 0; }   // step63
-    if (curIsM4a) m4aDec.rewind();     // step97
-    if (curIsOgg) oggDec.rewind();     // step106
-    rateReset();                       // step115
-    ts::reset();
-    vr::reset();
-    audioFile.seek(dataStart);
-    playedBytes = 0;
-    readPcm = 0;                       // step75
-    xfSkipTrack = false;
-    remaining = dataSize;
+    abRingClear();                     // step171
+    remaining = seekHead();
     if (ldPath.length()) { String p = ldPath; ldStart(p); }   // step95: 頭から測り直す
     Serial.println("飛ぶ: 曲の頭へ");
   } else {
@@ -13669,9 +14893,15 @@ uint32_t seekBy(int sec, uint32_t remaining) {
 }
 
 // ---------------- step166: カセットモード(出力側) ----------------
-bool casGlideOn() { return setCas && setCasG; }
+bool casGlideOn() { return (setCas && setCasG) || (setRec && setRecG); }   // step172: レコードも
 // 止めたあと、まだ止まりきっていない(音を出し続ける)。長く呼ばれていなければ、もう終わったことにする
 bool casTail() { return paused && casGlideOn() && casG.rate > 0 && millis() - casFillAt <= 200; }
+
+// step172: テープの「サー」か、レコードの「プチプチ」を足す(rate = 今の速さ)
+void modeNoise(int16_t* out, int n) {
+  if (setRec) rec::add(recZ, setRecP, casG.rate, out, n);
+  else cas::addHiss(casZ, setCas ? setCasH : 0, casG.rate, out, n);
+}
 
 // audioBuf から取り出して out に入れる(BT のコールバック・i2sTask から)。返すのは音の入ったバイト数(残りは呼ぶ側で 0 に)
 size_t casFill(int16_t* out, size_t frames) {
@@ -13680,14 +14910,18 @@ size_t casFill(int16_t* out, size_t frames) {
   uint32_t now = millis();
   if (!run && now - casFillAt > 200) casG.rate = 0;
   casFillAt = now;
-  casG.wow = setCas ? setCasF : 0;     // step167
-  const int hiss = setCas ? setCasH : 0;
+  const bool isRec = setRec;           // step172
+  casG.wow = setCas ? setCasF : isRec && setRecF ? setRecF + 2 : 0;     // step167
+  casG.up = isRec ? rec::UP : cas::UP;
+  casG.down = isRec ? rec::DOWN : cas::DOWN;
   if (!on) casG.rate = run ? cas::ONE : 0;
   if (casClear) {
     casClear = casVaried = false;
     casPrime = true;
     memset(casG.h, 0, sizeof(casG.h));
     casG.lp[0] = casG.lp[1] = 0;
+    if (isRec && !casWound) rec::drop(recZ);   // step172: 曲を選んだ・飛んだ → 針を落とす
+    casWound = false;
   }
   if (!run && casG.rate == 0) return 0;
   if (run && casG.rate == cas::ONE && !casG.wow) {  // ふつうの速さ: 今まで通り、そのまま流す
@@ -13703,7 +14937,7 @@ size_t casFill(int16_t* out, size_t frames) {
     int n = (int)((at + got) / 4);
     cas::remember(casG, out, n);
     casPrime = true;
-    cas::addHiss(casZ, hiss, casG.rate, out, n);
+    modeNoise(out, n);
     return at + got;
   }
   if (run && casG.rate == 0) {         // 動き出す前: 少したまるのを待つ(長くて 0.5秒)
@@ -13727,7 +14961,7 @@ size_t casFill(int16_t* out, size_t frames) {
     if (got < k) { memset((uint8_t*)in + got, 0, k - got); lack = true; }
     used += got;
     cas::render(casG, run, src, out + done * 2, n);
-    cas::addHiss(casZ, hiss, casG.rate, out + done * 2, n);
+    modeNoise(out + done * 2, n);
     done += n;
   }
   casVaried = true;
@@ -13740,6 +14974,7 @@ size_t casFill(int16_t* out, size_t frames) {
 void casWindFill(int16_t* out, size_t frames) {
   casFillAt = millis();
   casClear = true;                     // step167
+  casWound = true;                     // step172
   for (size_t i = 0; i < frames; i++, out += 2) {
     if (casCur >= 0 && !casQuiet && cas::windFrame(casSnip[casCur], CAS_SNIP, casCurPos, casCurStep, casRev, out)) continue;
     int nx = casNext;
@@ -13973,8 +15208,14 @@ void bmDump() {
 void applyPending() {
   if (!pendingSwitch) return;
   xSemaphoreTake(queueLock, portMAX_DELAY);
-  curIdx = pendingIdx;
-  curPos = findPos(pendingIdx);
+  nowIs(pendingIdx);                   // step170
+  // 次の曲を開いている間に割り込みが入った(もう開いた曲の前にある): 今の曲の後へ移す
+  int p = curPos, c = 0;
+  while (nxAny && p - c > 0 && queue.kind(order[p - c - 1]) == K_NEXT) c++;
+  if (c > 0) {
+    std::rotate(order.begin() + p - c, order.begin() + p, order.begin() + p + 1);
+    curPos = p - c;
+  }
   xSemaphoreGive(queueLock);
   pendingSwitch = false;
 }
@@ -14000,17 +15241,18 @@ void switchTo(int pos, int dir) {
     if (!queuePath(k, path, idx)) break;
     if (openTrack(path)) { opened = k; openedIdx = idx; openedPath = path; break; }
     Serial.printf("飛ばします: %s\n", path.c_str());
+    nxFailed(idx);                     // step170
   }
   playedBytes = 0;
 
   // 開いている間に loop がキューを入れ替えたり混ぜ直したりしていることがあるので、ロックを取ってから決める
   xSemaphoreTake(queueLock, portMAX_DELAY);
   if (opened >= 0 && ver == queueVersion) {
-    curIdx = openedIdx;
-    curPos = findPos(openedIdx);
+    nowIs(openedIdx);                  // step170
   } else {
     curIdx = -1;
     curPos = -1;
+    abClear();                         // step171
   }
   xSemaphoreGive(queueLock);
   if (opened < 0) {
@@ -14053,6 +15295,7 @@ bool switchGapless(int pos) {
       return true;
     }
     Serial.printf("飛ばします: %s\n", path.c_str());
+    nxFailed(idx);                     // step170
   }
   return false;
 }
@@ -14159,13 +15402,13 @@ bool xfReadTags(const String& path, int which) {
 // (runner 0114 で長い曲ばかり再生されて一度も重ならなかったが、ユーザーが触っていたためで、長い曲は重ねない仕様のままでよいと確認した)
 const char* xfWhyNot(uint32_t xBytes) {
   if (sleepAtTrackEnd) return "スリープタイマー「この曲の終わりまで」";
-  if (repeatMode == REP_ONE) return "1曲リピート";
   if (curPos < 0) return "曲がない";
+  bool wrap;
+  const int next = nextPos(wrap);      // step170
+  if (repeatMode == REP_ONE && next == curPos) return "1曲リピート";
   if (bmPath.length()) return "長い曲(10分以上。しおりを覚える曲)";
   if (totalPcm < xBytes * 2 + 10UL * BYTES_PER_SEC) return "短い曲";
-  int n = orderSize();
-  int next = curPos + 1;
-  if (next >= n) { if (repeatMode == REP_OFF || n == 0) return "最後の曲"; next = 0; }
+  if (wrap && (repeatMode == REP_OFF || orderSize() == 0)) return "最後の曲";
   String np, cp;
   int idx, ci;
   if (!queuePath(curPos, cp, ci) || !queuePath(next, np, idx)) return "次の曲が分からない";
@@ -14194,8 +15437,9 @@ const char* xfWhyNot(uint32_t xBytes) {
 //   (取り込む長さは 6秒まで。超えるときはそろえない)。重ねる長さは、取り込んだ長さ(終わりの無音を落とした後)になる
 bool xfPlan() {
   float xsec = XF_SECS[setXf];
-  int n = orderSize(), next = curPos + 1;
-  if (next >= n) next = 0;
+  bool wrap;
+  xfPlanGen = nxGen;                   // step170
+  const int next = nextPos(wrap);
   String cp, np;
   int i1, i2;
   xfBpmA = xfOffA = xfBpmB = xfOffB = 0;
@@ -14289,6 +15533,7 @@ void xfStartMix() {
   xfPos = 0;
   xfState = XF_MIX;
   xfDone++;
+  if (xfPlanGen != nxGen) xfBpmB = xfOffB = 0;   // step170: 準備の後に次の曲が変わった(前の次の曲の拍で頭を捨てない)
   // step79: 「拍の頭から」で次の曲に .bpm があれば、次の曲は最初の拍から入れる(頭の分を捨てる。表示の位置はその分 進める)
   if (setXfQ && xfBpmB > 0 && xfOffB > 0.0f) {
     const uint32_t song = (uint32_t)(xfOffB * BYTES_PER_SEC) & ~3UL;
@@ -14695,7 +15940,53 @@ bool pushAudio(const uint8_t* p, size_t n) {
   return true;
 }
 
+// step171: 区間リピートの B でぴったり切る・A の前を捨てる・つなぎ目をなめらかに
+bool pushAudioSong(const uint8_t* p, size_t n);
 bool pushAudioRate(const uint8_t* p, size_t n) {
+  if (casActive || (!abOn && !abHit && abSkipTo == 0 && abFadeIn >= AB_FADE)) return pushAudioSong(p, n);
+  while (n >= 4) {
+    if (abHit) return true;            // B まで積んだ: 残りは捨てる(readerTask が A へ戻す)
+    uint32_t f = n / 4;
+    if (abSkipTo > readPcm) {
+      uint32_t k = (uint32_t)((uint64_t)(abSkipTo - readPcm) * curRate / 44100) / 4;
+      if (k > 0) {
+        if (k > f) k = f;
+        readPcm += (uint32_t)((uint64_t)k * 4 * 44100 / curRate);
+        p += k * 4;
+        n -= k * 4;
+        continue;
+      }
+    }
+    abSkipTo = 0;
+    uint32_t left = UINT32_MAX;
+    if (abOn && !sleepAtTrackEnd) {
+      left = abB > readPcm ? (uint32_t)((uint64_t)(abB - readPcm) * curRate / 44100) / 4 : 0;
+      if (left == 0) { abHit = true; return true; }
+    }
+    if (f > left) f = left;
+    if (abFadeIn < AB_FADE || left <= AB_FADE) {
+      static int16_t tmp[AB_FADE * 2];
+      if (f > AB_FADE) f = AB_FADE;
+      const int16_t* in = (const int16_t*)p;
+      for (uint32_t i = 0; i < f; i++) {
+        uint32_t g = AB_FADE, o = left - i;
+        if (abFadeIn < AB_FADE) g = abFadeIn++;
+        if (o < g) g = o;
+        tmp[i * 2]     = (int16_t)((int32_t)in[i * 2] * (int32_t)g / (int32_t)AB_FADE);
+        tmp[i * 2 + 1] = (int16_t)((int32_t)in[i * 2 + 1] * (int32_t)g / (int32_t)AB_FADE);
+      }
+      if (!pushAudioSong((const uint8_t*)tmp, f * 4)) return false;
+    } else {
+      if (left != UINT32_MAX && f > left - AB_FADE) f = left - AB_FADE;
+      if (!pushAudioSong(p, f * 4)) return false;
+    }
+    p += f * 4;
+    n -= f * 4;
+  }
+  return true;
+}
+
+bool pushAudioSong(const uint8_t* p, size_t n) {
   // step104: 速さか高さを変えている間は測らない(読み込みタスクが手いっぱいで途切れるため)。
   //   この曲は覚えず、充電中のまとめて測る(lsTask)に任せる。1.0倍・0 に戻しても、この曲は頭から測っていないので測らない
   if (ldOn && (playSpeed != 100 || pitchSemi != 0)) {
@@ -14957,6 +16248,12 @@ void readerTask(void*) {
     int sk = seekReq;                  // step24: 10秒戻る/進む
     if (sk != 0) {
       seekReq = 0;
+      if (abToA && abSet && pendingSwitch && !noPlayable && !casActive) {   // step171: もう次の曲を開いていた: 今の曲を開き直す
+        abKeep = true;
+        switchTo(curPos, 1);
+        bmApplySeek();
+        abKeep = false;
+      }
       if (!noPlayable && !casActive) remaining = seekBy(sk, remaining);   // step166: 巻き戻し・早送りの間は飛ばない
       continue;
     }
@@ -14965,6 +16262,31 @@ void readerTask(void*) {
       continue;
     }
     if (casWindRun(remaining)) continue;   // step166
+    // step171: 区間の終わりまで積んだ(か、B の前に曲が終わった): バッファは捨てずに、A から続けて積む
+    if (!casActive && !pendingSwitch && (abHit || (remaining == 0 && abOn && !sleepAtTrackEnd))) {
+      if (!abHit && (decodeError || readPcm < abA + AB_MIN / 2)) {   // 進めない: くり返しをやめる
+        Serial.println("区間リピート: 読めないのでやめます");
+        abClear();
+        continue;
+      }
+      if (!flushStretch()) continue;
+      if (boundaryLeft > 0) {          // 1つ前に戻った所をまだ出していない(短い区間): 済むまで待つ
+        vTaskDelay(pdMS_TO_TICKS(5));
+        continue;
+      }
+      seekKeep = true;
+      remaining = abSeekA();
+      seekKeep = false;
+      uint32_t b = xStreamBufferBytesAvailable(audioBuf);
+      if (b == 0) {
+        playedBytes = abA;
+      } else {
+        boundaryStart = abA;
+        boundaryLeft = b;
+      }
+      abLaps = abLaps + 1;
+      continue;
+    }
     if (remaining == 0 && !casActive) {
       // step42: MP3 は、デコーダにたまっている最後の 1024 バイト未満もデコードしてから(今までは鳴らずに捨てていた)、
       //   終わりの詰め物(mp3trim が取っておいた分)を捨てる。1回だけ
@@ -14983,9 +16305,9 @@ void readerTask(void*) {
       }
       if (!gaplessTried && !sleepAtTrackEnd && curPos >= 0) {
         gaplessTried = true;
-        int gnext = (repeatMode == REP_ONE) ? curPos : curPos + 1;
-        bool lastStop = gnext >= orderSize() && repeatMode == REP_OFF;
-        if (gnext >= orderSize()) gnext = 0;
+        bool gwrap;
+        int gnext = nextPos(gwrap);    // step170
+        bool lastStop = gwrap && repeatMode == REP_OFF;
         bool captured = xfState == XF_CAPTURE;   // step75: 曲の終わりを取り込んである
         if (!lastStop && orderSize() > 0 && switchGapless(gnext)) {
           if (captured) xfStartMix();  // 次の曲の頭と混ぜ始める
@@ -15006,24 +16328,16 @@ void readerTask(void*) {
         vTaskDelay(pdMS_TO_TICKS(50));
         continue;
       }
-      int pos = curPos;
-      int next;
-      if (repeatMode == REP_ONE && pos >= 0) {
-        next = pos;                    // 同じ曲をもう一度
-      } else {
-        next = pos + 1;
-        if (next >= orderSize()) {
-          next = 0;
-          if (repeatMode == REP_OFF && !alRing) paused = true;   // step141: アラームは最後の曲の次も鳴らす
-        }
-      }
+      bool wrap;
+      int next = nextPos(wrap);        // step170(1曲リピートなら同じ曲)
+      if (wrap && repeatMode == REP_OFF && !alRing) paused = true;   // step141: アラームは最後の曲の次も鳴らす
       switchTo(next, 1);
       remaining = bmApplySeek();       // step56
       continue;
     }
 
     gaplessTried = false;              // step39: 曲の途中を読んでいる
-    if (!casActive) xfUpdate();        // step75: 曲の終わりが近ければ、クロスフェードの準備・取り込み
+    if (!casActive && !abOn) xfUpdate();   // step171: 区間リピートの間はしない。step75: 曲の終わりが近ければ、クロスフェードの準備・取り込み
     if (curIsFlac) {                   // step63: 1フレームずつデコードして積む
       uint32_t sd0 = tmSd, t0 = micros();
       int n = flacDec.next();
@@ -15064,6 +16378,16 @@ void readerTask(void*) {
     // step111: 16bit ステレオにすると 1組 4 バイト。モノラルなどで大きくなる分も buf に入るように、組の数を決める
     size_t chunk = curIsMp3 ? READ_CHUNK : READ_CHUNK / (frameBytes > 4 ? frameBytes : 4) * frameBytes;
     size_t want = remaining < chunk ? remaining : chunk;
+    if (curIsMp3 && !casActive) {      // step171: 読み始める所と、そこから出る音の曲の位置(飛んだ後に捨てる 2フレームの後)
+      uint32_t at = audioFile.position() - dataStart;
+      uint32_t lab = readPcm + (uint32_t)((uint64_t)(mp3Hold + MP3_SKIP_FRAMES * MP3_SAMPLES_PER_FRAME) * 4 * 44100 / curRate);
+      portENTER_CRITICAL(&abMux);
+      abRing[abRingAt][0] = at;
+      abRing[abRingAt][1] = lab;
+      abRingAt = (abRingAt + 1) % AB_RING;
+      if (abRingN < AB_RING) abRingN++;
+      portEXIT_CRITICAL(&abMux);
+    }
     uint32_t tRead = micros();
     size_t got = audioFile.read(buf, want);
     tmSd = tmSd + (micros() - tRead);  // step18
@@ -15076,7 +16400,7 @@ void readerTask(void*) {
     if (curIsMp3) {
       // デコーダに渡す。デコードできたPCMは mp3DataCallback でバッファに積まれる
       size_t off = 0;
-      while (off < got && switchReq < 0 && seekReq == 0 && !decodeError && !readerStop && (casActive ? casCapOn : casWind == 0)) {   // step166: 切れ端がたまったらやめる
+      while (off < got && !abHit && switchReq < 0 && seekReq == 0 && !decodeError && !readerStop && (casActive ? casCapOn : casWind == 0)) {   // step166: 切れ端がたまったらやめる
         // step18: デコードの時間 = write の時間 - その中で呼ばれた mp3DataCallback の時間
         uint32_t cb0 = mp3CbUs, t0 = micros();
         size_t n = mp3.write(buf + off, got - off);
@@ -15861,6 +17185,7 @@ void updateGoom(bool isPaused) {
 const uint32_t ART_MAX_BYTES = 1024 * 1024;
 
 int artWantSize() {
+  if (recViewOn()) return recLabD();           // step172: レコードのラベル
   if (setArtV == ART_V_FULL) return 240;       // step59
   if (setArtV == ART_V_TITLE) return min(240, 176 + LCD_DY);   // step136: 320 なら 240
   return (curStyle == STY_BIG ? 50 : 66) + LCD_DY;   // step136: 歌詞の所が伸びたので絵も大きく(320 なら 146 / 130)
@@ -16128,7 +17453,7 @@ void pngTest() {
 
 // loop から毎回: アルバムアートを出しているときだけ、曲が変わったら読む
 void updateArt() {
-  if (dispMode != DM_ART || screen != SCR_PLAYER || goomOn || pdKey >= 0 || casViewOn()) return;   // step167
+  if ((dispMode != DM_ART && !recViewOn()) || screen != SCR_PLAYER || goomOn || pdKey >= 0 || casViewOn()) return;   // step167。step172: レコードのラベルにも
   int idx = curIdx, size = artWantSize();
   uint32_t qv = queueVersion;
   if (idx < 0 || songCounting) return;
@@ -16147,7 +17472,7 @@ void updateArt() {
 // ---- step59: 全画面・曲名と時間のみ ----
 // 絵の画面を出すか。次の曲の絵を探している間は、前の絵を残す
 bool artViewWanted() {
-  if (casViewOn()) return false;       // step167
+  if (casViewOn() || recViewOn()) return false;       // step167、step172
   if (screen != SCR_PLAYER || goomOn || dispMode != DM_ART || setArtV == ART_V_SMALL) return false;
   int want = artWantSize();
   if (artReady && artSprSize == want) return true;
@@ -16352,9 +17677,64 @@ void casReels(bool isPaused) {
   casReelN++;
 }
 
+// step172: レコードを 1枚進める。回っていなければ、針が動いたとき・ラベルの絵が変わったときだけ
+void recSpin(bool isPaused) {
+  if (!casShell || !recBg || !recOut || !recLab || blLevel == 0) return;
+  uint32_t now = millis(), every = casActive ? 80 : 50, armEvery = 100;   // 針のコマは重い(約40〜60ms)ので、別に間をあける
+  if (!isPaused && !casActive && audioBuf) {               // 音を優先: バッファが減ったら枚数を減らす(カセットと同じ)
+    size_t fill = xStreamBufferBytesAvailable(audioBuf);
+    if (fill * 8 < audioBufBytes) every = 1000;
+    else if (fill * 4 < audioBufBytes) every = 250;
+    else if (fill * 2 < audioBufBytes) every = 125;
+    if (fill * 4 < audioBufBytes * 3) armEvery = 1000;
+  }
+  if (now - recAt < every) return;
+  float dt = min(now - recAt, (uint32_t)250) / 1000.0f;
+  recAt = now;
+  float v = 0;                         // 盤の速さ(1.0 = ふつうの再生)
+  if (casActive) v = casQuiet ? 0 : casDir * 2.5f;
+  else if (now - casFillAt <= 200 && !noPlayable) v = casG.rate / (float)cas::ONE * playSpeed / 100.0f;
+  if (isPaused && !casActive && !casTail()) v = 0;
+  // ラベルの絵: 新しい曲の絵が読めたら替える。探している間は前のまま、無ければ紙
+  bool lab = false;
+  if (artReady ? artVer != recLabVer || !recLabArt : curIdx != recLabIdx && artIdx == curIdx && artQVer == queueVersion) {
+    recMakeLab();
+    recLabVer = artVer;
+    recLabIdx = curIdx;
+    lab = true;
+  }
+  // 針: あるべき所へ、1秒に盤の半径くらいの速さで
+  const float to = recArmTo(), lim = recR() * min(now - recArmAt, (uint32_t)250) / 1000.0f;
+  float ar = recArmR + constrain(to - recArmR, -lim, lim);
+  bool lamp = v != 0, arm = now - recArmAt >= armEvery && (fabsf(to - recArmR) >= 0.7f || lamp != recLamp);
+  if (v == 0 && !lab && !arm) return;
+  uint32_t t0 = micros();
+  recAng += constrain(v * 3.4907f * dt, -0.9f, 0.9f);      // 33 1/3 回転 = 1秒に 200度
+  if (recAng > 2 * PI) recAng -= 2 * PI;
+  if (recAng < 0) recAng += 2 * PI;
+  const int cx = recCx(), lr = recLabD() / 2;
+  if (arm) {
+    recArmR = ar;
+    recArmAt = now;
+    recLamp = lamp;
+    float was = recArmNx;
+    recCompose();
+    int x0 = max(0, min(cx - lr, (int)min(was, recArmNx) - 8));
+    recPush(x0, 0, REC_W - x0, recH());
+    recArmN++;
+  } else {
+    recTurn();
+    recPush(cx - lr, recH() / 2 - lr, lr * 2, lr * 2);
+  }
+  uint32_t us = micros() - t0;
+  recUs += us;
+  if (us > recMaxUs) recMaxUs = us;
+  recN++;
+}
+
 // step167: ラベルの長い字を流す(端で止まって、頭に戻る)
 void casScroll(bool isPaused) {
-  if (!casShell || !casLbl || blLevel == 0) return;
+  if (!casShell || !(recViewOn() ? recTxt : casLbl) || blLevel == 0) return;   // step172
   uint32_t now = millis();
   if (now - casScAt < vizEvery(100, isPaused)) return;
   casScAt = now;
@@ -16457,7 +17837,7 @@ void updatePlayerScreen() {
   }
 
   // step17・19: 速さ・高さが変わっても描き直す
-  int modes = (shuffleOn ? 4 : 0) | repeatMode | (playSpeed << 3) | ((pitchSemi + 8) << 12) | (eqIsFlat() ? 0 : 1 << 17) | (favNow == 1 ? 1 << 18 : 0);   // step158
+  int modes = (shuffleOn ? 4 : 0) | repeatMode | (playSpeed << 3) | ((pitchSemi + 8) << 12) | (eqIsFlat() ? 0 : 1 << 17) | (favNow == 1 ? 1 << 18 : 0) | (abSet ? 1 << 19 : 0) | (abOn ? 1 << 20 : 0);   // step158、step171
   if (modes != lastModes) {
     lastModes = modes;
     drawModes();
@@ -16491,6 +17871,8 @@ void updatePlayerScreen() {
 
   // 経過時間と進行バーは秒が変わったときだけ描き直す
   uint32_t sec = playedBytes / BYTES_PER_SEC;
+  static uint32_t lastAb = 0;          // step171
+  if (abVer != lastAb) { lastAb = abVer; lastSec = UINT32_MAX; }
   if (sec != lastSec && pos >= 0) {
     lastSec = sec;
     if (small) drawTimeSmall(sec, totalPcm / BYTES_PER_SEC);   // step32・33: 歌詞・スペクトラム・波形の間は小さく
@@ -16516,6 +17898,8 @@ void updatePlayerScreen() {
   }
   updateClScroll(isPaused);            // step65: 長い曲名・アーティストを流す
   if (am == DM_CASS) { casReels(isPaused); casScroll(isPaused); }   // step167
+  if (am == DM_REC) { recSpin(isPaused); casScroll(isPaused); }     // step172
+  else if (recBg) recFree();
   // step33: スペクトラム・波形(描く時が来たら)
   updateViz(am, isPaused);
   // step24: 一番下の段はファンクションキーにしたので、buf・underrun は 2秒ごとのシリアルだけで見る(drawInfo は呼ばない)
@@ -17154,11 +18538,11 @@ void casStart(int dir) {
 // loop から毎回。l・r = 左・右の長押しが来た(再生画面・画面いっぱいの絵のときだけ)
 void casTick(bool l, bool r) {
   if (casHeld != 0) {
-    bool keep = casBtn && casBtn->pressed && screen == SCR_PLAYER && !holdOn && setCas && setCasW;
+    bool keep = casBtn && casBtn->pressed && screen == SCR_PLAYER && !holdOn && windOn();
     if (!keep) { casHeld = 0; casBtn = nullptr; casWind = 0; }
   } else if (casCmdUntil) {
     if ((int32_t)(millis() - casCmdUntil) >= 0) { casCmdUntil = 0; casWind = 0; }
-  } else if ((l || r) && l != r && setCas && setCasW && !noPlayable) {
+  } else if ((l || r) && l != r && windOn() && !noPlayable) {
     // 十字キー「今まで通り」では上 = 前、下 = 次
     casBtn = l ? (btnPrev.pressed ? &btnPrev : btnUp.pressed ? &btnUp : nullptr) : (btnNext.pressed ? &btnNext : btnDown.pressed ? &btnDown : nullptr);
     if (!casBtn) { Serial.println("[シリアル] 長押しは離すのが分からないので、cas rew 秒 / cas ff 秒 を使ってください"); return; }
@@ -17169,6 +18553,7 @@ void casTick(bool l, bool r) {
 void casCmd(const char* a, const char* b) {
   if (a && (strcmp(a, "on") == 0 || strcmp(a, "off") == 0)) {
     setCas = a[1] == 'n';
+    modeExcl(false);                   // step172
     setDirty = true;
     saveSettings();
   } else if (a && b && (strcmp(a, "view") == 0 || strcmp(a, "wow") == 0 || strcmp(a, "hiss") == 0)) {   // step167
@@ -17188,6 +18573,24 @@ void casCmd(const char* a, const char* b) {
   Serial.printf("[シリアル] カセットの画面=%s ゆれ=%s サー音=%s  リール %lu枚 平均 %.1fms 太さ %d/%d\n", CAS_NAMES[setCasV], CASF_NAMES[setCasF], CASH_NAMES[setCasH],
                 (unsigned long)casReelN, casReelN ? casReelUs / 1000.0f / casReelN : 0.0f, casShownR[0], casShownR[1]);
   casReelUs = casReelN = 0;
+}
+
+// step172: rec [on|off] / rec view|glide|wind on|off / rec wow|pop 0|1|2
+void recCmd(const char* a, const char* b) {
+  bool set = true;
+  if (a && !b && (strcmp(a, "on") == 0 || strcmp(a, "off") == 0)) { setRec = a[1] == 'n'; modeExcl(true); }
+  else if (a && b && strcmp(a, "view") == 0) setRecV = b[1] == 'n';
+  else if (a && b && strcmp(a, "glide") == 0) setRecG = b[1] == 'n';
+  else if (a && b && strcmp(a, "wind") == 0) setRecW = b[1] == 'n';
+  else if (a && b && strcmp(a, "wow") == 0) setRecF = constrain(atoi(b), 0, 2);
+  else if (a && b && strcmp(a, "pop") == 0) setRecP = constrain(atoi(b), 0, 2);
+  else set = false;
+  if (set) { setDirty = true; saveSettings(); }
+  Serial.printf("[シリアル] レコード=%s 画面=%s 回り始め・止まる=%s 手で回す=%s ゆれ=%s プチプチ=%s  今の速さ %.2f 位置 %.1f秒\n", CAS_NAMES[setRec], CAS_NAMES[setRecV],
+                CAS_NAMES[setRecG], CAS_NAMES[setRecW], CASF_NAMES[setRecF], CASH_NAMES[setRecP], casG.rate / (float)cas::ONE, playedBytes / (float)BYTES_PER_SEC);
+  Serial.printf("[シリアル] レコードの画面: %lu枚 平均 %.1fms(うち 針が動いた %lu枚)最大 %.1fms 台を描く %.1fms 絵=%s 針 %.0f\n", (unsigned long)recN, recN ? recUs / 1000.0f / recN : 0.0f,
+                (unsigned long)recArmN, recMaxUs / 1000.0f, recBgUs / 1000.0f, recLabArt ? "ジャケット" : "なし", recArmR);
+  recUs = recN = recArmN = recMaxUs = 0;
 }
 
 // ---------------- step168: BT の記録 ----------------
@@ -17650,7 +19053,7 @@ void shotDump(LGFX_Sprite* s) {
 
 // step167: カセットの画面の写しをシリアルへ(試験用。形は rxShot と同じ「個数:色」)
 void casShot() {
-  if (!casViewOn() || screen != SCR_PLAYER || goomOn || pdKey >= 0) { Serial.println("[写し] カセットの画面を出してから"); return; }
+  if ((!casViewOn() && !recViewOn()) || screen != SCR_PLAYER || goomOn || pdKey >= 0) { Serial.println("[写し] カセット・レコードの画面を出してから"); return; }
   LGFX_Sprite s(&lcd);
   s.setPsram(true);
   s.setColorDepth(16);
@@ -17658,9 +19061,12 @@ void casShot() {
   s.fillSprite(COL_BG);
   gx = &s;
   casShell = false;
-  casDrawLabel(String(casText[0]), String(casText[1]), true);
-  casReelAt = millis() - 50;
-  casReels(paused);
+  if (recViewOn()) recDrawLabel(String(casText[0]), String(casText[1]), true);   // step172
+  else {
+    casDrawLabel(String(casText[0]), String(casText[1]), true);
+    casReelAt = millis() - 50;
+    casReels(paused);
+  }
   drawTimeSmall(playedBytes / BYTES_PER_SEC, totalPcm / BYTES_PER_SEC);
   drawFkBar();
   gx = &lcd;
@@ -17673,7 +19079,7 @@ void casShot() {
 // ---------------- step36: シリアルからの操作 ----------------
 void serialHelp() {
   Serial.println("[シリアル] コマンド: prev / next / up / down / menu / back / play / vol+ / vol- / f1 / f2 / f3(後ろに long で長押し)、"
-                 "action 番号(F キーの操作。22 = 視覚化、25 = お気に入り、26 = カセット)、cas [on|off] / cas rew|ff 秒 / cas view on|off / cas wow|hiss 0|1|2 / casshot(カセット)、btpair(番号の画面の試し)/ btlog(BT の記録)、fav [list]、hist [recent|most](聞いた曲)/ histtest、speed 150 / pitch 6 / eq 1 / out wired|bt / seekend 秒、tags(今の曲のタグ)/ tagtest(タグ読みの試験)、catbuild [all|stop](目録を作る)/ cat [番号](目録を見る)/ cattest(目録の試験)/ lib(アーティストの一覧)/ libplay album|artist|track 番号、hold(ロック)/ vol(音量と上限)/ vlim wired|bt 番号(音量の上限)、bigmake 個数(/BigTest に試験の WAV を作る)/ bigtest [/フォルダ] [play](一覧を読む試験)/ bigdel(試験の WAV を消す)、fw(プログラムの場所と update.bin)/ fw update(SD の update.bin で更新して再起動)、wifi(Wi-Fi モードに入る。SD の wifitool.bin を使う)、tabcheck(係数の表の確かめ)、amp(アンプの様子)/ ampvol N(アンプの音量 0〜63)/ wcap N(有線の上限 dBFS)/ usb(USB・電池・充電中)、rtc(時計)/ rtc set 2026-12-18t21:30:05 / rtc pmu、help");
+                 "action 番号(F キーの操作。22 = 視覚化、25 = お気に入り、26 = カセット、28 = レコード)、cas [on|off] / cas rew|ff 秒 / cas view on|off / cas wow|hiss 0|1|2 / casshot(カセット)、rec [on|off] / rec view|glide|wind on|off / rec wow|pop 0|1|2(レコード)、btpair(番号の画面の試し)/ btlog(BT の記録)、nx [N|cat N|dir|del N](次に再生)、ab [A秒 B秒|press|off](区間リピート)、fav [list]、hist [recent|most](聞いた曲)/ histtest、listen [open|demo|shot|test|flush](聴いた時間)、speed 150 / pitch 6 / eq 1 / out wired|bt / seekend 秒、tags(今の曲のタグ)/ tagtest(タグ読みの試験)、catbuild [all|stop](目録を作る)/ cat [番号](目録を見る)/ cattest(目録の試験)/ lib(アーティストの一覧)/ libplay album|artist|track 番号、hold(ロック)/ vol(音量と上限)/ vlim wired|bt 番号(音量の上限)、bigmake 個数(/BigTest に試験の WAV を作る)/ bigtest [/フォルダ] [play](一覧を読む試験)/ bigdel(試験の WAV を消す)、fw(プログラムの場所と update.bin)/ fw update(SD の update.bin で更新して再起動)、wifi(Wi-Fi モードに入る。SD の wifitool.bin を使う)、tabcheck(係数の表の確かめ)、amp(アンプの様子)/ ampvol N(アンプの音量 0〜63)/ wcap N(有線の上限 dBFS)/ usb(USB・電池・充電中)、rtc(時計)/ rtc set 2026-12-18t21:30:05 / rtc pmu、help");
 }
 
 // 1行のコマンドを実行する
@@ -17713,6 +19119,7 @@ void serialCommand(char* line) {
     return;
   }
   if (strcmp(w[0], "cas") == 0) { casCmd(n > 1 ? w[1] : nullptr, n > 2 ? w[2] : nullptr); return; }   // step166
+  if (strcmp(w[0], "rec") == 0) { recCmd(n > 1 ? w[1] : nullptr, n > 2 ? w[2] : nullptr); return; }   // step172
   if (strcmp(w[0], "ratetest") == 0) { rateTestStart(false); return; }   // step115
   if (strcmp(w[0], "rateload") == 0) { rateTestStart(true); return; }   // step115
   if (strcmp(w[0], "lcdh") == 0) {                               // step136: lcdh 240|320(液晶の高さを覚えて再起動)
@@ -17956,6 +19363,8 @@ void serialCommand(char* line) {
   if (strcmp(w[0], "tagtest") == 0) { tagSelfTest(); return; }   // step45
   if (strcmp(w[0], "cattest") == 0) { catSelfTest(); return; }   // step46
   if (strcmp(w[0], "lib") == 0 || strcmp(w[0], "libplay") == 0) { libSerial(w, n); return; }   // step47
+  if (strcmp(w[0], "nx") == 0) { nxSerial(w, n); return; }       // step170
+  if (strcmp(w[0], "ab") == 0) { abSerial(w, n); return; }       // step171
   if (strcmp(w[0], "cat") == 0) { catDump(n >= 2 ? (uint32_t)atoi(w[1]) : 0); return; }
   if (strcmp(w[0], "catmark") == 0) { if (n >= 2) catMark((uint32_t)atoi(w[1])); else Serial.println("[シリアル] catmark 番号"); return; }   // step130
   if (strcmp(w[0], "catauto") == 0) { catAutoCheck(true); return; }
@@ -17976,6 +19385,7 @@ void serialCommand(char* line) {
   if (strcmp(w[0], "jacket") == 0) { jktSerial(n >= 2 ? w[1] : ""); return; }   // step163
   if (strcmp(w[0], "findtest") == 0) { findTest(); return; }     // step161
   if (strcmp(w[0], "find") == 0) { findSerial(n >= 2 ? w[1] : ""); return; }
+  if (strcmp(w[0], "listen") == 0) { stSerial(n >= 2 ? w[1] : ""); return; }   // step173
   if (strcmp(w[0], "hist") == 0) {                               // step160: 聞いた曲の記録
     bool most = n >= 2 && strcmp(w[1], "most") == 0;
     if (screen == SCR_LIST && (listKind == L_PLVIEW || listKind == L_CONFIRM) && histIs(plPath)) { Serial.println("[シリアル] 一覧を開いている間は使えません"); return; }
@@ -20339,7 +21749,7 @@ const char* const RX_SHUF[3] = { "―", "オフ", "オン" };
 bool rxRepeatOne() { return rxRepSent == 2; }
 bool rxCant(int a) {                   // 受信機ではできない操作(曲はスマホにあり、音は有線だけなので)
   return a == FA_OUTPUT || a == FA_ADDPL || a == FA_SPEED || a == FA_OPEN_FOLDER || a == FA_OPEN_M3U || a == FA_OPEN_QUEUE ||
-         a == FA_CHART || a == FA_BPM || a == FA_FAV || a == FA_CASS;   // step158、step166
+         a == FA_CHART || a == FA_BPM || a == FA_FAV || a == FA_CASS || a == FA_AB || a == FA_REC;   // step158、step166、step171
 }
 int rxViewShown() { return rxView == RV_GOOM ? rxViewBack : rxView; }   // 「表示」の値。絵の間は、閉じたら出るもの(音楽と同じ)
 uint32_t rxPdSig() {
@@ -21392,6 +22802,11 @@ void loop() {
       bool fast = hb && (evUp == EV_LONG || evDown == EV_LONG) && millis() - hb->changedAt >= LIST_FAST_MS;
       if (dx || dy) findMove(dx, fast ? dy * 4 : dy);
       evPrev = evNext = evUp = evDown = EV_NONE;
+    } else if (screen == SCR_LIST && listKind == L_LISTEN && pdKey < 0) {   // step173: 左右 = 画面、上下 = 前・次の週や月
+      stKeys((evNext == EV_SHORT ? 1 : 0) - (evPrev == EV_SHORT ? 1 : 0), (evUp != EV_NONE ? 1 : 0) - (evDown != EV_NONE ? 1 : 0),
+             evMenu == EV_SHORT, evMenu == EV_LONG, evBack == EV_SHORT);
+      evPrev = evNext = evUp = evDown = evMenu = EV_NONE;
+      if (stEatBack) evBack = EV_NONE;
     } else if (screen == SCR_LIST && listKind == L_JACKET && pdKey < 0) {   // step163: 絵のマスも 4方向
       int dx = (evNext != EV_NONE ? 1 : 0) - (evPrev != EV_NONE ? 1 : 0), dy = (evDown != EV_NONE ? 1 : 0) - (evUp != EV_NONE ? 1 : 0);
       const Button* hb = btnDown.pressed ? &btnDown : btnUp.pressed ? &btnUp : nullptr;
@@ -21552,7 +22967,9 @@ void loop() {
   updateSleep();                       // step26
   updateTags();                        // step45: 曲が変わったらタグを読み直す
   favUpdate();                         // step158: 今の曲がお気に入りか
+  nxTick();                            // step170: 鳴らし終えた割り込みを外す
   histTick();                          // step160: 聞いた曲を数える
+  stTick();                            // step173: 聴いた時間を数える
   bootMark("タグ");
   alBatFlushCheck();                   // step143: アラーム待ちの間の電池の記録を SD へ
   catAutoCheck(false);                 // step130: Wi-Fi ツールでタグを変えた曲があれば、目録を直し始める

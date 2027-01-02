@@ -33,7 +33,7 @@
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 
-const char* TOOL_VERSION = "wifi_tool_v1.3";
+const char* TOOL_VERSION = "wifi_tool_v1.4";
 bool swapMB = false;                             // step138: 戻る・メニューの入れ替え(NVS "settings" "bswp")
 const char* HOME_NAME    = "esp32-player";      // 家の Wi-Fi では http://esp32-player.local
 const char* WEB_USER     = "player";            // 家の Wi-Fi でページを開くときの名前(パスワードは本体の Wi-Fi と同じ)
@@ -762,16 +762,22 @@ const SetKey SET_KEYS[] = {
   { "casv", 1, 2 },  // step167: カセットの画面
   { "casf", 1, 3 },  // step167: ゆれ
   { "cash", 1, 3 },  // step167: サー音
+  { "rec", 0, 2 },   // step172: レコードモード(カセットモードとどちらか。両方オンなら本体がカセットにする)
+  { "recv", 1, 2 },  // step172: レコードの画面
+  { "recg", 1, 2 },  // step172: 回り始め・止まる音
+  { "recw", 1, 2 },  // step172: 手で回す
+  { "recf", 1, 3 },  // step172: ゆれ
+  { "recp", 1, 3 },  // step172: プチプチ音
   { "btio", 0, 3 },  // step168: BT の番号の決め方(自動・入力する・聞かない)
   { "btlg", 0, 2 },  // step168: BT の記録
 };
 const int SET_KEY_COUNT = sizeof(SET_KEYS) / sizeof(SET_KEYS[0]);
-const int FK_SLOTS = 6, FG_COUNT = 3, PD_SLOTS = 8, FA_COUNT = 27;   // step80: 「BPM を決める」(24)、step158: 「お気に入り」(25)
-const int FK_CHOICES = FG_COUNT + FA_COUNT;         // 0 = なし、1〜3 = プルダウン、4〜29 = 1つの操作
+const int FK_SLOTS = 6, FG_COUNT = 3, PD_SLOTS = 8, FA_COUNT = 29;   // step80: 「BPM を決める」(24)、step158: 「お気に入り」(25)
+const int FK_CHOICES = FG_COUNT + FA_COUNT;         // 0 = なし、1〜3 = プルダウン、4〜31 = 1つの操作
 const uint8_t FK_DEF[FK_SLOTS] = { 1, 4, 2, 13, 3, 20 };
 const uint8_t PD_DEF[FG_COUNT][PD_SLOTS] = {
   { 1, 2, 3, 4, 5, 6, 18, 21 },
-  { 7, 8, 9, 10, 15, 24, 25, 0 },   // step80: BPM を決める、step158: お気に入り
+  { 7, 8, 9, 10, 15, 24, 25, 27 },   // step80: BPM を決める、step158: お気に入り
   { 11, 12, 13, 14, 16, 17, 22, 23 },
 };
 // "resume" の中の音の設定(loadResume と同じ)
@@ -1062,7 +1068,7 @@ bool mvFixResume(const String& from, const String& to) {
   Preferences r;
   if (!r.begin("resume", false)) return false;
   bool hit = false;
-  const char* keys[] = { "src", "track" };
+  const char* keys[] = { "src", "track", "nxa" };   // step170: nxa
   for (const char* k : keys) {
     if (!r.isKey(k)) continue;
     String np = mvRemap(r.getString(k, ""), from, to);

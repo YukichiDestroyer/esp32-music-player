@@ -13,7 +13,7 @@ This firmware contains the following third-party components. Full license texts 
 | LovyanGFX の日本語フォント(lgfxJapanGothic、IPA フォントから作られたもの) | IPA | IPA Font License Agreement v1.0 | `licenses/IPA_Font_License_Agreement_v1.0.txt` |
 | TJpgDec(LovyanGFX の中) | Copyright (C) 2019, ChaN | TJpgDec のライセンス | `licenses/other-notices.txt` |
 | pngle・QR コード・miniz(LovyanGFX の中) | 各ファイルの頭のとおり | MIT / public domain | `licenses/other-notices.txt` |
-| Opus 1.5.2(`firmware/step169_v1_3/src/opus`) | Copyright (c) Xiph.Org Foundation, Skype Limited ほか | BSD 3-Clause | `licenses/Opus-COPYING.txt` |
+| Opus 1.5.2(`firmware/step174_v1_4/src/opus`) | Copyright (c) Xiph.Org Foundation, Skype Limited ほか | BSD 3-Clause | `licenses/Opus-COPYING.txt` |
 | stb_vorbis 1.25(`stb_vorbis_impl.h`) | Sean Barrett | public domain または MIT | `licenses/other-notices.txt` |
 | Arduino core for ESP32 3.3.8 | Espressif Systems ほか | GNU LGPL 2.1 | https://github.com/espressif/arduino-esp32 |
 | ESP-IDF(上の中。FreeRTOS・lwIP・Bluedroid・mbedTLS など) | Espressif Systems ほか | Apache 2.0 ほか(各部品) | https://github.com/espressif/esp-idf |

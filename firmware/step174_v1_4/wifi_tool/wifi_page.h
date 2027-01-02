@@ -231,6 +231,7 @@ canvas{display:block;width:100%}
   <h3>画面・電源</h3><div id="sets">読んでいます…</div>
   <h3>音</h3><div id="snd"></div>
   <h3>カセット</h3><div id="cset"></div>
+  <h3>レコード</h3><div id="rset"></div>
   <details><summary>イコライザーのカスタムの値</summary><div class="sub">動かすと、イコライザーが「カスタム」になります。</div><div id="eqb"></div></details>
   <details><summary>ファンクションキー</summary><div id="fks"></div></details>
   <details><summary>プルダウンの中身</summary><div class="sub">「なし」の枠は詰めて出ます。</div><div id="pds"></div></details>
@@ -254,7 +255,7 @@ canvas{display:block;width:100%}
 
 <h2>ファイルから更新</h2>
 <div class="box">
-  <div class="sub">音楽のプログラムをビルドしてできる「〜.ino.bin」を選ぶ(.merged.bin・.bootloader.bin・.partitions.bin ではない方。例: esp32-music-player-v1.3.ino.bin。wifi_tool.ino.bin・wifitool.bin ではない)。送り終わると本体が再起動して、新しい音楽のプログラムで起きる。</div>
+  <div class="sub">音楽のプログラムをビルドしてできる「〜.ino.bin」を選ぶ(.merged.bin・.bootloader.bin・.partitions.bin ではない方。例: esp32-music-player-v1.4.ino.bin。wifi_tool.ino.bin・wifitool.bin ではない)。送り終わると本体が再起動して、新しい音楽のプログラムで起きる。</div>
   <div class="bar"><label class="btn">.bin を選んで更新<input type="file" id="fw" accept=".bin" hidden></label></div>
   <div id="fwmsg"></div>
   <progress id="fwprog" max="100" value="0" hidden></progress>
@@ -632,14 +633,21 @@ var CSET=[                                                               // step
  ['casv','カセットの画面',['オフ','オン']],                                // step167
  ['casf','ゆれ(テープの音)',['オフ','弱い','強い']],
  ['cash','サー音(テープの音)',['オフ','小さい','大きい']]];
+var RSET=[                                                               // step172
+ ['rec','レコードモード(カセットとどちらか)',['オフ','オン']],
+ ['recv','レコードの画面',['オフ','オン']],
+ ['recg','回り始め・止まる音',['オフ','オン']],
+ ['recw','手で回す(左・右を押し続ける)',['オフ','オン']],
+ ['recf','ゆれ(レコードの音)',['オフ','弱い','強い']],
+ ['recp','プチプチ音',['オフ','小さい','大きい']]];
 var EQF=['60Hz','250Hz','1kHz','4kHz','12kHz'];
 var SKS=[5,10,15,30],SKL=[30,60,120,180,300,600];
 var FA=['なし','シャッフル','リピート','BT/有線','','','プレイリストに追加','速さ','高さ','EQ プリセット','音を元に戻す',
- 'フォルダを開く','プレイリストを開く','再生中のリスト','BT機器','イコライザー','設定','画面を消す','スリープタイマー','','','表示','視覚化','譜面','BPM を決める','お気に入り','カセット'];
+ 'フォルダを開く','プレイリストを開く','再生中のリスト','BT機器','イコライザー','設定','画面を消す','スリープタイマー','','','表示','視覚化','譜面','BPM を決める','お気に入り','カセット','区間リピート','レコード'];
 var FG=['再生','エフェクト','開く'];
 var FKN=['F1 短く押す','F1 長く押す','F2 短く押す','F2 長く押す','F3 短く押す','F3 長く押す'];
 var SDEF={bl:3,sty:0,col:0,dim:2,off:2,auto:2,sks:1,skl:1,vlw:0,vlb:0,dsp:1,artv:0,batv:0,rg:1,xf:0,xfa:0,vzb:0,xfb:0,xfq:0,dimu:0,offu:0,blog:0,vzf:1,gmf:0,gms:1,anim:1,topc:0,keym:0,bswp:0,ledm:0,ledb:1,ledg:2,ledr:3,alm:0,alh:7,alt:0,alv:3,als:0,alk:0,btw:1,shuf:0,rep:0,spd:100,pit:0,eqp:0,eqc:[0,0,0,0,0],
- fk:[1,4,2,13,3,20],pd:[1,2,3,4,5,6,18,21,7,8,9,10,15,24,25,0,11,12,13,14,16,17,22,23],jack:2,cas:0,casg:1,casw:1,casv:1,casf:1,cash:1,btio:0,btlg:0};
+ fk:[1,4,2,13,3,20],pd:[1,2,3,4,5,6,18,21,7,8,9,10,15,24,25,27,11,12,13,14,16,17,22,23],jack:2,cas:0,casg:1,casw:1,casv:1,casf:1,cash:1,rec:0,recv:1,recg:1,recw:1,recf:1,recp:1,btio:0,btlg:0};
 var SV=null;
 function sec(s){return s>=60&&s%60==0?(s/60)+'分':s+'秒'}
 function faName(a){var s=(a==4||a==5)?SKS[SV.sks]:(a==19||a==20)?SKL[SV.skl]:0;if(s)return sec(s)+((a==4||a==19)?'戻る':'進む');return FA[a]}
@@ -656,7 +664,9 @@ function srender(){
   var b=$('snd');b.innerHTML='';
   SND.forEach(function(t){var s=mkSel(t[2],SV[t[0]],function(){SV[t[0]]=+this.value;sdirty()});s.id='s_'+t[0];b.appendChild(row(t[1],s))});
   var cs=$('cset');cs.innerHTML='';
-  CSET.forEach(function(t){cs.appendChild(row(t[1],mkSel(t[2],SV[t[0]],function(){SV[t[0]]=+this.value;sdirty()})))});
+  CSET.forEach(function(t){cs.appendChild(row(t[1],mkSel(t[2],SV[t[0]],function(){SV[t[0]]=+this.value;if(t[0]=='cas'&&SV.cas&&SV.rec){SV.rec=0;srender()}sdirty()})))});
+  var rs=$('rset');rs.innerHTML='';                                       // step172
+  RSET.forEach(function(t){rs.appendChild(row(t[1],mkSel(t[2],SV[t[0]],function(){SV[t[0]]=+this.value;if(t[0]=='rec'&&SV.rec&&SV.cas){SV.cas=0;srender()}sdirty()})))});
   var e=$('eqb');e.innerHTML='';
   EQF.forEach(function(f,i){var r=document.createElement('input');r.type='range';r.min=-12;r.max=12;r.step=1;r.value=SV.eqc[i];
     var v=document.createElement('span');v.className='v';
@@ -678,7 +688,7 @@ function sload(){$('sets').textContent='読んでいます…';
     var n=$('snote');n.textContent=j.rs?'':'まだ本体で曲を再生していないので、「音」の設定は効きません(本体で一度 曲を開いてから Wi-Fi モードに入り直してください)';n.className=j.rs?'':'err'})
   .catch(function(x){$('sets').textContent='読めませんでした: '+x.message})}
 function ssave(){var b=new URLSearchParams();
-  SETS.concat(SND,CSET).forEach(function(t){b.append(t[0],SV[t[0]])});
+  SETS.concat(SND,CSET,RSET).forEach(function(t){b.append(t[0],SV[t[0]])});
   ['fk','pd','eqc'].forEach(function(k){b.append(k,SV[k].join(','))});
   return fetch('/api/settings',{method:'POST',body:b}).then(function(r){return r.text().then(function(t){if(!r.ok)throw new Error(t||r.status)})})}
 $('ssave').onclick=function(){if(!SV)return;ssave().then(function(){smsg('保存しました。Wi-Fi モードを終わると効きます')}).catch(function(x){smsg('保存できませんでした: '+x.message,'err')})};
@@ -688,13 +698,13 @@ $('sdef').onclick=function(){if(!SV||!confirm('全部 最初の値にします�
 $('sload').onclick=sload;
 // ---- step69: 設定をファイルに書き出す・読み込む ----
 var SKIND='esp32-music-player-settings';
-function sok(k,v){var t=SETS.concat(SND,CSET).filter(function(x){return x[0]==k})[0];if(!t||typeof v!='number'||v%1)return false;
+function sok(k,v){var t=SETS.concat(SND,CSET,RSET).filter(function(x){return x[0]==k})[0];if(!t||typeof v!='number'||v%1)return false;
   var o=t[2];return Array.isArray(o[0])?o.some(function(x){return x[0]===v}):v>=0&&v<o.length}
 function aok(a,n,lo,hi){return Array.isArray(a)&&a.length==n&&a.every(function(v){return typeof v=='number'&&v%1==0&&v>=lo&&v<=hi})}
-var SARR=[['fk',6,0,29,'ファンクションキー'],['pd',24,0,26,'プルダウンの中身'],['eqc',5,-12,12,'イコライザーのカスタムの値']];
+var SARR=[['fk',6,0,31,'ファンクションキー'],['pd',24,0,28,'プルダウンの中身'],['eqc',5,-12,12,'イコライザーのカスタムの値']];
 $('sexp').onclick=function(){var dirty=$('smsg').className=='dirty';
   fetch('/api/settings').then(function(r){if(!r.ok)throw new Error(r.status);return r.json()}).then(function(j){
-    var s={};SETS.concat(SND,CSET).forEach(function(t){s[t[0]]=j[t[0]]});SARR.forEach(function(a){s[a[0]]=j[a[0]]});
+    var s={};SETS.concat(SND,CSET,RSET).forEach(function(t){s[t[0]]=j[t[0]]});SARR.forEach(function(a){s[a[0]]=j[a[0]]});
     var d=new Date(),z=function(n){return (n<10?'0':'')+n},day=d.getFullYear()+'-'+z(d.getMonth()+1)+'-'+z(d.getDate());
     var o={kind:SKIND,ver:1,date:day+' '+z(d.getHours())+':'+z(d.getMinutes()),music:INFO.music||'',tool:INFO.ver||'',settings:s};
     var name='player-settings-'+day.replace(/-/g,'')+'-'+z(d.getHours())+z(d.getMinutes())+'.json';
@@ -710,7 +720,7 @@ $('simp').onchange=function(){var f=this.files[0];this.value='';if(!f)return;
   rd.onload=function(){var o=null;try{o=JSON.parse(rd.result)}catch(x){}
     if(!o||o.kind!==SKIND||!o.settings||typeof o.settings!='object'){smsg('「'+f.name+'」はこの本体の設定のファイルではないようです','err');return}
     var s=o.settings,nv=JSON.parse(JSON.stringify(SV)),ch=0,bad=[],miss=0;
-    SETS.concat(SND,CSET).forEach(function(t){var k=t[0];if(!(k in s)){miss++;return}if(!sok(k,s[k])){bad.push(t[1]);return}if(nv[k]!==s[k]){nv[k]=s[k];ch++}});
+    SETS.concat(SND,CSET,RSET).forEach(function(t){var k=t[0];if(!(k in s)){miss++;return}if(!sok(k,s[k])){bad.push(t[1]);return}if(nv[k]!==s[k]){nv[k]=s[k];ch++}});
     SARR.forEach(function(a){var k=a[0];if(!(k in s)){miss++;return}if(!aok(s[k],a[1],a[2],a[3])){bad.push(a[4]);return}if(nv[k].join()!=s[k].join()){nv[k]=s[k].slice();ch++}});
     var t='「'+f.name+'」'+(o.date?'('+o.date+' に書き出した物)':'')+'。今と違う所 '+ch+' 個';
     if(bad.length)t+='。値がおかしいので今のままにする所: '+bad.join('、');

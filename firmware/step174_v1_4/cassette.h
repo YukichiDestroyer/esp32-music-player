@@ -18,20 +18,23 @@ const int      BLK  = 64;                          // 1回に作るフレーム�
 
 // ゆれ: 3つの波(約0.6Hz・1.7Hz・7.3Hz)を足す。WSTEP は 1フレームに進む量(2^32 で 1周)、WAMP は速さの変わる量(ONE = 1.0)
 const uint32_t WSTEP[3] = { 58435, 165567, 710963 };
-const int32_t  WAMP[3][3] = { { 0, 0, 0 }, { 30199, 13422, 8389 }, { 105696, 46976, 30199 } };   // オフ / 弱い(最大 ±0.31%)/ 強い(±1.09%)
+const uint32_t WSTEP_R[3] = { 54106, 108212, 162318 };   // step172: レコード(1周に 1回・2回)
+const int32_t  WAMP[5][3] = { { 0, 0, 0 }, { 30199, 13422, 8389 }, { 105696, 46976, 30199 },
+                               { 25166, 5033, 0 }, { 83886, 16777, 0 } };   // step172: レコード 弱い(±0.16%)/ 強い(±0.54%)。前の 3つは   // オフ / 弱い(最大 ±0.31%)/ 強い(±1.09%)
 
 struct Glide {
   uint32_t rate = 0;                   // 今の速さ(0〜ONE。ゆれは入れない)
   uint32_t ph   = 0;                   // h[3] と h[4] の間の位置
   uint32_t wp[3] = { 0, 0, 0 };        // ゆれの波の位置
-  uint8_t  wow  = 0;                   // ゆれの強さ(0〜2)
+  uint8_t  wow  = 0;                   // ゆれの強さ(0〜2 カセット、step172: 3〜4 レコード)
   int16_t  h[TAPS * 2] = { 0 };        // 受け取った音の最後の 8フレーム
   int32_t  lp[2] = { 0, 0 };           // 音をこもらせる分(16倍の値)
+  uint32_t up = UP, down = DOWN;       // step172: 1フレームに変わる速さ(レコードはゆっくり)
 };
 
-inline uint32_t nextRate(uint32_t r, bool run) {
-  if (run) return r + UP >= ONE ? ONE : r + UP;
-  return r <= DOWN ? 0 : r - DOWN;
+inline uint32_t nextRate(const Glide& g, uint32_t r, bool run) {
+  if (run) return r + g.up >= ONE ? ONE : r + g.up;
+  return r <= g.down ? 0 : r - g.down;
 }
 
 // 今のゆれの倍率(ONE = 1.0)
@@ -47,7 +50,7 @@ inline int need(const Glide& g, bool run, int n) {
   uint32_t r = g.rate, ph = g.ph, w = wowMul(g);
   int k = 0;
   while (n-- > 0) {
-    r = nextRate(r, run);
+    r = nextRate(g, r, run);
     ph += stepOf(r, w);
     while (ph >= ONE) { ph -= ONE; k++; }
   }
@@ -57,11 +60,11 @@ inline int need(const Glide& g, bool run, int n) {
 // buf は 頭の TAPS フレームが空き(ここで g.h を入れる)、その後ろに need() のフレーム数
 inline void render(Glide& g, bool run, int16_t* buf, int16_t* out, int n) {
   const uint32_t w = wowMul(g);
-  for (int i = 0; i < 3; i++) g.wp[i] += WSTEP[i] * (uint32_t)n;
+  for (int i = 0; i < 3; i++) g.wp[i] += (g.wow > 2 ? WSTEP_R : WSTEP)[i] * (uint32_t)n;
   memcpy(buf, g.h, sizeof(g.h));
   const int16_t* s = buf;
   while (n-- > 0) {
-    g.rate = nextRate(g.rate, run);
+    g.rate = nextRate(g, g.rate, run);
     g.ph += stepOf(g.rate, w);
     while (g.ph >= ONE) { g.ph -= ONE; s += 2; }
     const int16_t* c = COEF[g.ph >> 16];
