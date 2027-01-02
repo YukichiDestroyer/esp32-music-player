@@ -474,14 +474,19 @@ bool Decoder::seek(uint64_t target, uint32_t* skip) {
   if (si.total == 0 || target >= si.total) return false;
   uint32_t lo = si.audioStart, hi = fileSize;
   uint64_t loS = 0, hiS = si.total;
-  for (int it = 0; it < 16 && hi > lo + 64 && hiS > loS; it++) {
-    uint32_t guess = lo + (uint32_t)((uint64_t)(hi - lo) * (target - loS) / (hiS - loS));
+  // step166: 割合の見当だけだと、静かな所と大きな所の差が大きい曲で片側からしか近づかず、16回で終わって
+  //   曲の頭から全部デコードして捨てていた(何十秒も無音)。範囲が半分にならなかったら、次は真ん中を見る
+  bool half = false;
+  for (int it = 0; it < 40 && hi > lo + 64 && hiS > loS; it++) {
+    uint32_t width = hi - lo;
+    uint32_t guess = lo + (half ? width / 2 : (uint32_t)((uint64_t)width * (target - loS) / (hiS - loS)));
     if (guess >= hi) guess = hi - 1;
     setPos(guess);
     uint32_t at;
     if (!findFrame(&at) || at >= hi) {  // この先に頭が無い: 上の範囲を縮める
       if (guess <= lo) break;
       hi = guess;
+      half = !half && hi - lo > width / 2;
       continue;
     }
     uint64_t s = hSample;
@@ -492,6 +497,7 @@ bool Decoder::seek(uint64_t target, uint32_t* skip) {
     }
     if (s > target) { hi = at; hiS = s; }
     else { lo = at; loS = s; if (at == guess) { lo = at; } if (hi - at < 8192) break; }
+    half = !half && hi - lo > width / 2;
   }
   // 残りは lo のフレームから順にデコードして捨てる
   setPos(lo);

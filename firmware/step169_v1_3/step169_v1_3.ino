@@ -8,7 +8,7 @@
 // 有線のヘッドホン(PCM5102)で鳴らします。液晶 ST7789、ボタンは MCP23017、時計は RV-3032。
 // 使い方は docs/説明書.md、作り方(ボード・ライブラリ)は README.md。
 //
-// 版: SW_VERSION(step165_v1_2)
+// 版: SW_VERSION(step169_v1_3)
 // 中のコメントの「stepNN」は、作っていったときの番号です。
 //
 // ボード: ESP32 Dev Module(ESP32-WROVER-E、フラッシュ 8MB、PSRAM 有効)
@@ -53,6 +53,8 @@
 #include "goom.h"                      // step34: 画面いっぱいの音の絵
 #include "chart.h"                     // step60: 譜面ファイルの表示
 #include "sdformat.h"                  // step62: SD カードの初期化
+#include "cassette.h"   // step166
+#include "btpair.h"                    // step168
 #include "downmix.h"                   // step164: 3ch 以上を左右に混ぜる
 #include "flac.h"                      // step63: FLAC
 #include "m4a.h"                       // step97: M4A(AAC)
@@ -188,7 +190,7 @@ const uint16_t SEEK_S_SECS[] = { 5, 10, 15, 30 };
 const int      SEEK_S_DEF    = 1;      // 10秒
 const uint16_t SEEK_L_SECS[] = { 30, 60, 120, 180, 300, 600 };
 const int      SEEK_L_DEF    = 1;      // 1分
-const char*    SW_VERSION   = "v1.2";
+const char*    SW_VERSION   = "v1.3";
 volatile bool  rxMode       = false;   // step151: BT 受信機モードで動いている
 // step154: 受信機モードの様子(LED・EQ・画面いっぱいの絵も見る)
 volatile bool     rxConn     = false;  // スマホがつながっている
@@ -448,6 +450,12 @@ void rwBtEvent(uint16_t ev, int media, int a2d, uint32_t freeBefore);
 volatile bool     btLsConnecting = false;    // A2DP の知らせが「つないでいる」(イヤホンからつないできたときも)
 volatile uint32_t btLsConnAt = 0;            // 最後に「つながった」の知らせが来た時刻(0 = まだ)
 
+// step168: 記録と番号の画面(定義は btSaved の後。どれも BT のタスクから呼べる)
+void btLogf(const char* fmt, ...);
+bool btPairGap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t* param);
+bool btFoundCallback(const char* name, esp_bd_addr_t addr, int rssi);
+volatile bool prBusy = false;                // 番号の画面を出している(つなぐのを途中でやめない)
+
 class PlayerA2DPSource : public BluetoothA2DPSource {
 public:
   // step37: 覚えている機器へつなぎに行った回数と、最後に行った機器の番号(loop がシリアルに出す)
@@ -465,6 +473,12 @@ public:
   volatile bool     streamHeld = false;       // BT のタスク → loop: 止めてある(止める・戻すを頼んだ時点で変わる)
   volatile uint32_t holdCount = 0, resumeCount = 0;   // 止めた回数・戻した回数(シリアルに出す)
   volatile int      linkMode = -1;            // 0 = 普通、2 = sniff(電波を休めている)。-1 = まだ知らせが無い
+  // step168: 流れを戻すとき
+  volatile bool     resumeWant = false;       // 戻している途中(loop が 250ms ごとにきっかけを送る)
+  volatile uint32_t resumeMs = 0;             // 前に戻ったときにかかった時間
+  bool              ctrlPend = false;         // esp_a2d_media_ctrl の返事を待っている
+  uint32_t          ctrlAt = 0, resumeAt = 0;
+  int               resumeTry = 0;
 
   PlayerA2DPSource() { self = this; }
 
@@ -520,6 +534,7 @@ protected:
   // step146: restOn(有線で休む)の間は、force(「探す」を選んだ)のときだけ探す
   void startSearch(bool allowPage = true, bool force = false) {
     if (manualOff || (restOn && !force) || discovery_active || is_connected()) return;   // step14: つながっていれば探さない
+    if (prBusy) return;                       // step168: 番号を入れている間は、ほかへつなぎに行かない
     forceSearch = force;
     if (allowPage) {
       uint8_t a[ESP_BD_ADDR_LEN];
@@ -544,6 +559,7 @@ protected:
   }
 
   void connectNow(const uint8_t* a) {
+    btLogf("つなぎに行く " BTA_F, BTA(a));       // step168
     esp_bt_gap_cancel_discovery();            // 検索の途中だとつなぎにくい(止まっても app_gap_callback で再開させない)
     memcpy(peer_bd_addr, a, ESP_BD_ADDR_LEN);
     set_last_connection(peer_bd_addr);        // disconnect() はこのアドレスを切る
@@ -603,21 +619,106 @@ protected:
 
   // step92: 音の流れを streamHold に合わせる(BT のタスクで動く。どのイベントの後にも通る)
   void syncStream() {
+    uint32_t now = millis();
     if (s_a2d_state != APP_AV_STATE_CONNECTED || !is_connected()) {
       if (s_media_state == MS_HOLD) s_media_state = MS_IDLE;   // 切れたら、次につながったときにライブラリが始める
       streamHeld = false;
+      resumeWant = false;
+      ctrlPend = false;
       return;
+    }
+    if (resumeWant && s_media_state == MS_STARTED) {   // step168: 音の流れが戻った
+      resumeWant = false;
+      resumeMs = now - resumeAt;
+      btLogf("音の流れが戻った %lums(頼んだ %d回)", (unsigned long)resumeMs, resumeTry);
     }
     if (streamHold && s_media_state == MS_STARTED) {
       streamHeld = true;
       s_media_state = MS_HOLD;
       esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_SUSPEND);
+      ctrlPend = true;
+      ctrlAt = now;
       holdCount = holdCount + 1;
-    } else if (!streamHold && s_media_state == MS_HOLD) {
-      streamHeld = false;
-      s_media_state = MS_IDLE;                // 準備できたかを聞き、返事が来たらライブラリが START する
+    } else if (!streamHold && (s_media_state == MS_HOLD || (resumeWant && s_media_state == MS_IDLE))) {
+      if (s_media_state == MS_HOLD) {
+        streamHeld = false;
+        s_media_state = MS_IDLE;              // 準備できたかを聞き、返事が来たらライブラリが START する
+        resumeWant = true;
+        resumeAt = now;
+        resumeTry = 0;
+        resumeCount = resumeCount + 1;
+      }
+      // step168: 前に頼んだこと(SUSPEND など)の返事が来る前に頼むと断られるので待つ。だめだったら 250ms 後に頼み直す(loop がきっかけを送る)
+      if (ctrlPend && now - ctrlAt < 1500) return;
+      if (resumeTry > 0 && now - ctrlAt < 250) return;
+      if (resumeTry >= 30) { resumeWant = false; return; }   // あとは今まで通り 10秒ごとの合図に任せる
       esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
-      resumeCount = resumeCount + 1;
+      ctrlPend = true;
+      ctrlAt = now;
+      resumeTry++;
+    }
+  }
+
+  // step168: 番号の画面の間は、10秒ごとの合図で「つながらなかった」にしない
+  void bt_app_av_state_connecting_hdlr(uint16_t event, void* param) override {
+    if (event == BT_HEART_BEAT_EVT && prBusy) { s_connecting_heatbeat_count = 0; return; }
+    BluetoothA2DPSource::bt_app_av_state_connecting_hdlr(event, param);
+  }
+
+  // step168: 見つかった機器を記録する(1回の検索で 1台 1行)。名前を知らせない古い機器(EIR なし)はライブラリが捨てるので、ここで一覧に入れる
+  uint8_t logSeen[16][ESP_BD_ADDR_LEN];
+  int     logSeenN = 0;
+  bool noteFound(esp_bt_gap_cb_param_t* param, uint32_t cod) {
+    uint8_t* eir = nullptr;
+    int rssi = -127;
+    char name[64] = "";
+    for (int i = 0; i < param->disc_res.num_prop; i++) {
+      esp_bt_gap_dev_prop_t* p = param->disc_res.prop + i;
+      if (!p->val) continue;
+      if (p->type == ESP_BT_GAP_DEV_PROP_EIR) eir = (uint8_t*)p->val;
+      else if (p->type == ESP_BT_GAP_DEV_PROP_RSSI) rssi = *(int8_t*)p->val;
+      else if (p->type == ESP_BT_GAP_DEV_PROP_BDNAME) {
+        int n = min(p->len, (int)sizeof(name) - 1);
+        memcpy(name, p->val, n);
+        name[n] = 0;
+      }
+    }
+    bool audio = esp_bt_gap_is_valid_cod(cod) && is_valid_cod_service(cod);
+    bool seen = false;
+    for (int i = 0; i < logSeenN; i++) if (memcmp(logSeen[i], param->disc_res.bda, ESP_BD_ADDR_LEN) == 0) seen = true;
+    if (!seen && logSeenN < 16) {
+      memcpy(logSeen[logSeenN++], param->disc_res.bda, ESP_BD_ADDR_LEN);
+      char en[ESP_BT_GAP_MAX_BDNAME_LEN + 1] = "";
+      if (eir) BluetoothA2DPSource::get_name_from_eir(eir, (uint8_t*)en, nullptr);
+      en[40] = 0;
+      btLogf("見つけた " BTA_F " 分類=0x%06lX 電波=%d %s%s「%s」", BTA(param->disc_res.bda), (unsigned long)cod, rssi,
+             audio ? "" : "音の機器ではない ", eir ? "" : "EIRなし ", en[0] ? en : name);
+    }
+    if (eir || !audio) return false;
+    if (btFoundCallback(name, param->disc_res.bda, rssi)) {   // 覚えている機器: ライブラリが「見つけた」ときと同じにする
+      s_a2d_state = APP_AV_STATE_DISCOVERED;
+      memcpy(peer_bd_addr, param->disc_res.bda, ESP_BD_ADDR_LEN);
+      set_last_connection(peer_bd_addr);
+      esp_bt_gap_cancel_discovery();
+    }
+    return true;
+  }
+
+  // step168: 接続・音の流れの出来事を記録する
+  void logA2d(uint16_t event, void* param) {
+    if (!param) return;
+    esp_a2d_cb_param_t* a = (esp_a2d_cb_param_t*)param;
+    if (event == ESP_A2D_CONNECTION_STATE_EVT) {
+      static const char* const N[] = { "切れた", "つないでいる", "つながった", "切っている" };
+      int st = a->conn_stat.state;
+      btLogf("A2DP %s " BTA_F "%s", st >= 0 && st < 4 ? N[st] : "?", BTA(a->conn_stat.remote_bda),
+             st == 0 ? (a->conn_stat.disc_rsn == ESP_A2D_DISC_RSN_NORMAL ? "(ふつうに)" : "(急に・つながらず)") : "");
+    } else if (event == ESP_A2D_AUDIO_STATE_EVT) {
+      btLogf("A2DP 音の流れの状態 %d", (int)a->audio_stat.state);
+    } else if (event == ESP_A2D_MEDIA_CTRL_ACK_EVT) {
+      ctrlPend = false;
+      if (a->media_ctrl_stat.status != ESP_A2D_MEDIA_CTRL_ACK_SUCCESS)
+        btLogf("A2DP 頼んだこと %d は断られた(%d)", (int)a->media_ctrl_stat.cmd, (int)a->media_ctrl_stat.status);
     }
   }
 
@@ -648,9 +749,12 @@ protected:
       linkMode = param->mode_chg.mode;
       return;
     }
+    if (btPairGap(event, param)) return;      // step168: 番号の入力・確認はこちらで答える
     if (event == ESP_BT_GAP_DISC_STATE_CHANGED_EVT) {
       if (param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STARTED) {
         searchCount = searchCount + 1;
+        logSeenN = 0;                         // step168
+        btLogf("探し始めた");
         if (is_connected()) esp_bt_gap_cancel_discovery();   // つながっているのに始まった検索は、すぐ止める
         else if (restOn && !forceSearch) { is_end = true; esp_bt_gap_cancel_discovery(); }   // step146: 起動時にライブラリが始める検索も止める
       }
@@ -695,6 +799,7 @@ protected:
         if (p->type == ESP_BT_GAP_DEV_PROP_COD && p->val) cod = *(uint32_t*)(p->val);
       }
       btNoteCod(param->disc_res.bda, cod);
+      if (noteFound(param, cod)) return;      // step168
     }
     BluetoothA2DPSource::app_gap_callback(event, param);
   }
@@ -707,6 +812,7 @@ protected:
       btLsConnecting = st == ESP_A2D_CONNECTION_STATE_CONNECTING;
       if (st == ESP_A2D_CONNECTION_STATE_CONNECTED) btLsConnAt = millis() | 1;
     }
+    logA2d(event, param);                       // step168
     BluetoothA2DPSource::bt_app_av_sm_hdlr(event, param);
     rwBtEvent(event, s_media_state, s_a2d_state, fb);
     syncStream();                               // step92: 止める・戻すの頼みが、始まる途中などで残っていれば今する
@@ -909,6 +1015,38 @@ volatile bool noPlayable = false;    // 再生できる曲が1つもない(メ�
 volatile bool readerStop    = false; // loop → 読み込みタスク: ファイルを閉じて止まって(電源を切る前)
 volatile bool readerStopped = false; // 読み込みタスクが止まった
 volatile int  volume     = VOL_START;
+// step166: カセットモード
+//   始め・止めの音(出力側だけが使う)
+cas::Glide casG;                       // casG.rate: 今の速さ(0〜cas::ONE)
+volatile uint32_t casFillAt = 0;       // 出力側が最後に音を取りに来た時刻
+cas::Hiss casZ;                        // step167: サー音
+bool     casVaried = false;            // casG.h の後ろ 4フレームは、受け取ったがまだ出していない(そのまま流す前に出す)
+bool     casPrime  = true;             // step167: casG.h の後ろ 4フレームがまだ無い(render の前に受け取る)
+bool     casClear  = true;             // step167: 音が飛んだ(曲の切り替え・飛ぶ・巻き戻し)。前の音の残りは使わない
+bool     casWaiting = false;           // 動き出す前に、バッファが少したまるのを待っている
+uint32_t casWaitAt = 0;
+//   巻き戻し・早送り
+const uint32_t CAS_SNIP = 15876;       // 切れ端 1つのフレーム数(0.36秒)
+int16_t* casSnip[2] = { nullptr, nullptr };   // PSRAM。初めて使うときに取って、持っておく
+volatile int  casWind   = 0;           // loop → 読み込みタスク: −1 = 巻き戻し、1 = 早送り、0 = 離した
+volatile bool casActive = false;       // 読み込みタスク: 巻き戻し・早送りの最中
+volatile bool casOutOn  = false;       // 出力側は audioBuf でなく切れ端を鳴らす
+volatile bool casQuiet  = false;       // 曲の端まで来た: 無音にする
+volatile int  casNext   = -1;          // 読み込みタスク → 出力側: 次に鳴らす切れ端(出力側が取ると −1)
+volatile uint32_t casNextStep = 2 << 16;      // その切れ端の速さ(Q16)
+volatile bool casRev    = false;
+int      casCur = -1;                  // 出力側: 今の切れ端
+uint32_t casCurPos = 0, casCurStep = 2 << 16;
+bool     casCapOn = false;             // 読み込みタスク: デコードした音を切れ端に取り込む
+uint32_t casCapN = 0;
+int      casCapTo = 0;
+int      casState = 0;                 // 0 = 次の所を選ぶ、1 = 取り込み中、2 = 渡した(取られるのを待つ)
+int      casDir = 0;
+int64_t  casTarget = 0;                // 今の位置(曲の中。44.1kHz のバイト)
+uint32_t casBeginAt = 0, casMoveAt = 0, casPieceAt = 0, casPubAt = 0;
+uint32_t casCostMs = 0;                // 切れ端 1つの用意にかかる時間(ならした値)
+uint32_t casPieces = 0, casCostSum = 0, casCostMax = 0;   // シリアル cas に出す
+volatile uint32_t casRepeats = 0;      // 間に合わず、同じ切れ端をもう一度鳴らした回数
 bool curIsMp3    = false;            // 読み込みタスクだけが使う
 bool curIsFlac   = false;            // step63: 読み込みタスクだけが使う
 fl::Decoder    flacDec;              // step63
@@ -997,7 +1135,7 @@ bool setDirty   = false;               // 変えたが、まだ NVS に書いて
 // 「設定」の行
 int  setStyle = 0;                     // step31: スタイル(STYLE_NAMES の何番目か)
 int  setTheme = 0;                     // step28: 色。step31: 0 = スタイルに合わせる、k = THEMES[k - 1]
-const int SET_ITEMS    = 43;           // step149: 有線イヤホン(42)。step146: 有線のとき BT(41)
+const int SET_ITEMS    = 51;           // step168: BT の番号・記録(49・50)。step167: カセットの画面・ゆれ・サー音(46〜48)。step166: カセット(43〜45)。step149: 有線イヤホン(42)。step146: 有線のとき BT(41)
 //                                          // step142: 鳴らすもの・アラーム音(39・40)。 step141: アラームの 4つ(35〜38)。 step140: LED の 4つ(31〜34)。 step138: 「十字キー」(29)・「戻る・メニュー」(30)。step135: 「上に出すもの」(28)。step128: 「動き」(27)           // step85: 「電池の記録」で 1つ増えた。step94: 「下がる速さ」(24)。step98: 「画面いっぱいの絵」(25)。step99: 「絵の広げ方」(26)
 // step64: 画面(0〜6)・音(7〜9)・操作(10〜12)・本体(13〜15)の順に並べ替えた。
 // step75: 音に「クロスフェード」(8)と「同じアルバムの見分け方」(9)を足して、後ろを 2つずらした
@@ -1064,6 +1202,19 @@ const int SET_JACK     = 42;           // step149: 有線イヤホン(NVS "jack"
 const int JACK_OFF = 0, JACK_PAUSE = 1, JACK_ALL = 2, JACK_COUNT = 3;
 const char* const JACK_NAMES[JACK_COUNT] = { "使わない", "抜くと停止", "停止+ボタン" };
 int setJack = JACK_ALL;                // 最初は 止める+ボタン
+// step166: カセット(NVS "cas"・"casg"・"casw")
+const int SET_CAS = 43, SET_CASG = 44, SET_CASW = 45;
+const char* const CAS_NAMES[2] = { "オフ", "オン" };
+int setCas = 0, setCasG = 1, setCasW = 1;   // カセットモードは最初 オフ。中の 2つは オン
+// step167: カセットの画面(NVS "casv")・ゆれ("casf")・サー音("cash")
+const int SET_CASV = 46, SET_CASF = 47, SET_CASH = 48;
+const char* const CASF_NAMES[3] = { "オフ", "弱い", "強い" };
+const char* const CASH_NAMES[3] = { "オフ", "小さい", "大きい" };
+int setCasV = 1, setCasF = 1, setCasH = 1;
+// step168: BT の番号の決め方(NVS "btio")・BT の記録("btlg")
+const int SET_BTIO = 49, SET_BTL = 50;
+const char* const BTIO_NAMES[3] = { "自動", "入力する", "聞かない" };
+int setBtIo = 0, setBtL = 0;
 // step140: LED が何を表すか
 const int SET_LEDM = 31, SET_LEDB = 32, SET_LEDG = 33, SET_LEDR = 34;   // NVS "ledm"・"ledb"・"ledg"・"ledr"
 const int LM_ALL = 0, LM_WARN = 1, LM_OFF = 2, LM_COUNT = 3;
@@ -1153,25 +1304,25 @@ const char* const SEC_NAMES[SEC_COUNT] = { "画面", "音", "操作", "本体" }
 const int FA_NONE = 0, FA_SHUFFLE = 1, FA_REPEAT = 2, FA_OUTPUT = 3, FA_BACK_S = 4, FA_FWD_S = 5, FA_ADDPL = 6,
           FA_SPEED = 7, FA_PITCH = 8, FA_EQNEXT = 9, FA_SOUNDRESET = 10,
           FA_OPEN_FOLDER = 11, FA_OPEN_M3U = 12, FA_OPEN_QUEUE = 13, FA_OPEN_BT = 14, FA_OPEN_EQ = 15, FA_OPEN_SET = 16,
-          FA_SCREENOFF = 17, FA_SLEEP = 18, FA_BACK_L = 19, FA_FWD_L = 20, FA_DISPLAY = 21, FA_VIZ = 22, FA_CHART = 23, FA_BPM = 24, FA_FAV = 25, FA_COUNT = 26;   // step80: BPM を決める   // step32: 歌詞、step33: 「表示」(時間・歌詞・スペクトラム・波形を回す)、step34: 視覚化
+          FA_SCREENOFF = 17, FA_SLEEP = 18, FA_BACK_L = 19, FA_FWD_L = 20, FA_DISPLAY = 21, FA_VIZ = 22, FA_CHART = 23, FA_BPM = 24, FA_FAV = 25, FA_CASS = 26, FA_COUNT = 27;   // step166: カセット   // step80: BPM を決める   // step32: 歌詞、step33: 「表示」(時間・歌詞・スペクトラム・波形を回す)、step34: 視覚化
 // 飛ぶ操作(4・5・19・20)の名前は秒数から作る(faName / faShort)ので、ここは使わない
 const char* const FA_NAMES[FA_COUNT] = {
   "なし", "シャッフル", "リピート", "BT/有線", "", "", "プレイリストに追加",
   "速さ", "高さ", "EQ プリセット", "音を元に戻す",
   "フォルダ", "プレイリスト", "再生中のリスト", "BT機器", "イコライザー", "設定",   // step90: 「開く」を消した
-  "画面を消す", "スリープタイマー", "", "", "表示", "視覚化", "譜面", "BPM", "お気に入り" };
+  "画面を消す", "スリープタイマー", "", "", "表示", "視覚化", "譜面", "BPM", "お気に入り", "カセット" };
 // step90: 操作のアイコン(-1 = 無し)。シャッフル・リピート・出力は今の値で変わる(faIcon)
 const int8_t FA_ICONS[FA_COUNT] = {
   -1, IC_SHUFFLE, IC_REPEAT, IC_WIRED, IC_REWIND, IC_FFWD, IC_ADDPL,
   IC_SPEED, IC_PITCH, IC_SLIDERS, IC_UNDO,
   IC_FOLDER, IC_PLAYLIST, IC_QUEUE, IC_BT, IC_SLIDERS, IC_GEAR,
-  IC_SCREEN, IC_MOON, IC_REWIND, IC_FFWD, IC_CLOCK, IC_BARS, IC_SCORE, IC_METRONOME, IC_HEART };
+  IC_SCREEN, IC_MOON, IC_REWIND, IC_FFWD, IC_CLOCK, IC_BARS, IC_SCORE, IC_METRONOME, IC_HEART, IC_CASSETTE };
 // 再生画面の下の段に出す短い名前。step32: 「F1」の後ろに収まるよう 12px の字で 4文字まで(英数字は半分の幅)
 const char* const FA_SHORT[FA_COUNT] = {
   "なし", "SHUF", "リピート", "BT/有線", "", "", "曲を追加",
   "速さ", "高さ", "EQ", "音を戻す",
   "フォルダ", "m3u", "再生中", "BT機器", "EQ画面", "設定",
-  "画面オフ", "タイマー", "", "", "表示", "視覚化", "譜面", "BPM", "お気に" };
+  "画面オフ", "タイマー", "", "", "表示", "視覚化", "譜面", "BPM", "お気に", "カセット" };
 // プルダウン
 const int FG_PLAY = 0, FG_SOUND = 1, FG_OPEN = 2, FG_COUNT = 3;
 const int PD_SLOTS = 8;                // step27: 1つのプルダウンの枠の数(画面の高さで 8行まで)
@@ -1201,11 +1352,12 @@ const uint8_t PC_PLAY[]  = { FA_SHUFFLE, FA_REPEAT, FA_BACK_S, FA_FWD_S, FA_BACK
 const uint8_t PC_SOUND[] = { FA_OUTPUT, FA_SPEED, FA_PITCH, FA_EQNEXT, FA_SOUNDRESET };
 const uint8_t PC_VIEW[]  = { FA_DISPLAY, FA_VIZ, FA_CHART, FA_SCREENOFF };
 const uint8_t PC_OPEN[]  = { FA_OPEN_FOLDER, FA_OPEN_M3U, FA_OPEN_QUEUE, FA_OPEN_BT, FA_OPEN_EQ, FA_OPEN_SET };
+const uint8_t PC_CAS[]   = { FA_CASS };   // step166: 「エフェクト」「音」とは別の種類
 struct PickCat { const char* name; const uint8_t* items; uint8_t count; };
-const int PC_COUNT = 4;
+const int PC_COUNT = 5;
 const PickCat PICK_CATS[PC_COUNT] = {
   { "再生", PC_PLAY, sizeof(PC_PLAY) }, { "音", PC_SOUND, sizeof(PC_SOUND) },
-  { "表示", PC_VIEW, sizeof(PC_VIEW) }, { "開く", PC_OPEN, sizeof(PC_OPEN) } };
+  { "表示", PC_VIEW, sizeof(PC_VIEW) }, { "開く", PC_OPEN, sizeof(PC_OPEN) }, { "カセット", PC_CAS, sizeof(PC_CAS) } };
 bool pickPd   = false;                 // true なら「▼ の中身」の枠、false なら F キー
 int  pickSlot = 0;                     // どの枠か
 int  pickCat  = 0;                     // 選んでいる種類(-1 = プルダウン)
@@ -1347,6 +1499,9 @@ int    addFromCursor = 0;
 String plPath;                       // 開いているプレイリスト(先頭に "/")
 int    plFromKind   = L_PLAYLISTS;   // 戻るで帰る一覧
 int    plFromCursor = 0;
+// step168: 番号の画面・BT の記録(中身は casShot の前)
+extern bool prOpen;
+extern QueueHandle_t btLogQ;
 // 確認
 const int CF_REMOVE = 0;             // 曲を外す
 const int CF_DELETE = 1;             // プレイリストを削除する
@@ -1974,6 +2129,9 @@ bool      lyIsSrt  = false;
 uint32_t  lyVer    = 0;                // 読み直すたびに増やす(画面の描き直しに使う)
 // step33: 再生画面の時間の所に出すもの(F キーの「表示」で順に回す。NVS "dsp")。歌詞は、その曲に歌詞があるときだけ
 const int DM_TIME = 0, DM_LYRICS = 1, DM_SPEC = 2, DM_WAVE = 3, DM_ART = 4, DM_COUNT = 5;   // step58: DM_ART
+const int DM_CASS = 5;                 // step167: カセットの画面。「表示」では選べない(areaMode だけが返す)
+bool casViewOn() { return setCas && setCasV; }
+bool casShell = false;                 // step167: カセットの外側を描いてある
 const char* const DM_NAMES[DM_COUNT] = { "時間", "歌詞", "スペクトラム", "波形", "アルバムアート" };
 int       dispMode = DM_LYRICS;        // step32 の「歌詞: 出す」と同じ
 // step58: アルバムアート
@@ -2590,6 +2748,7 @@ void drawStaticParts() {
     return;
   }
   lcd.fillScreen(COL_BG);
+  casShell = false;                    // step167
   clThumb = -1;                        // step64
   // step66: 一番上の段の地。ガラス・大きい字は見出しの地、サイバーはネオンの線
   if (clHdr()) headerBg(0, 240);
@@ -2701,6 +2860,109 @@ String titleText(int pos) {
   return displayName(queue.name(order[pos]));
 }
 
+// ---------------- step167: カセットの画面 ----------------
+//   再生画面の真ん中(clBodyTop〜clAreaEnd)に 224 × casH() のカセット。下に小さな時間。320 の液晶では、間に大きな曲名とアーティスト
+//   動くのは窓の中だけ(casReels が PSRAM のスプライトに描いて送る)
+LGFX_Sprite* casSpr = nullptr;         // 窓の中(CAS_WW × CAS_WH、PSRAM)
+LGFX_Sprite* casLbl = nullptr;         // ラベルの字を流す所(CAS_LW × 18、PSRAM)
+float        casAng[2] = { 0, 0 };     // リールの向き(左・右)
+uint32_t     casReelAt = 0;
+int          casShownR[2] = { -1, -1 };
+uint32_t     casReelUs = 0, casReelN = 0;   // シリアル cas に出す
+String       casText[2];               // 曲名・アーティスト
+int          casOff[2] = { 0, 0 }, casMax[2] = { 0, 0 };
+uint32_t     casHold[2] = { 0, 0 }, casScAt = 0;
+bool         casEnd[2] = { false, false };
+const int CAS_X = 8, CAS_W = 224, CAS_WW = 150, CAS_WH = 46, CAS_WX = 45, CAS_LX = 24, CAS_LW = 192;
+const uint16_t CAS_PAPER = RGB565(0xF2, 0xEA, 0xD4), CAS_INK = RGB565(0x28, 0x24, 0x20), CAS_INK2 = RGB565(0x6A, 0x5C, 0x4C),
+               CAS_TAPE = RGB565(0x4A, 0x30, 0x22), CAS_TAPE2 = RGB565(0x78, 0x52, 0x3C), CAS_HUB = RGB565(0xEC, 0xEC, 0xE8), CAS_WIN = RGB565(0x14, 0x14, 0x18);
+bool casTall() { return clAreaEnd() - clBodyTop() > 200; }
+int  casH()    { return min(138, clAreaEnd() - clBodyTop() - 18); }
+int  casY()    { return clBodyTop() + (casTall() ? 6 : 0); }
+int  casTimeY() { return clAreaEnd() - (casTall() ? 22 : 17); }
+
+void casDrawShell() {
+  const int y = casY(), h = casH(), bot = y + h;
+  const uint16_t body = RGB565(0x34, 0x38, 0x42), edge = RGB565(0x78, 0x80, 0x90), dark = RGB565(0x1C, 0x1E, 0x24);
+  const uint16_t band = TH->mono ? RGB565(0xE0, 0xB0, 0x20) : mix565(COL_BAR, COL_ACC, 90);
+  gx->fillRect(0, clBodyTop(), 240, clAreaEnd() - clBodyTop(), COL_BG);
+  gx->fillRoundRect(CAS_X, y, CAS_W, h, 8, body);
+  gx->drawRoundRect(CAS_X, y, CAS_W, h, 8, edge);
+  gx->fillRoundRect(14, y + 7, 212, 103, 5, CAS_PAPER);     // ラベル
+  gx->fillRect(14, y + 50, 212, 5, mix565(band, 0xFFFF, 110));
+  gx->fillRect(14, y + 55, 212, 50, band);
+  gx->drawFastHLine(22, y + 28, 196, mix565(CAS_PAPER, CAS_INK2, 90));   // 字の下の線
+  gx->drawFastHLine(22, y + 47, 196, mix565(CAS_PAPER, CAS_INK2, 90));
+  gx->fillRoundRect(CAS_WX - 3, y + 54, CAS_WW + 6, CAS_WH + 6, 5, dark);   // 窓の枠
+  gx->setFont(&fonts::Font4);
+  gx->setTextDatum(middle_center);
+  gx->setTextColor(mix565(band, 0x0000, 190));
+  gx->drawString("A", 28, y + 80);
+  for (int k = 0; k < 4; k++) {                            // 四隅のねじ
+    int sx = k & 1 ? 226 : 13, sy = k & 2 ? bot - 7 : y + 5;
+    gx->fillCircle(sx, sy, 2, edge);
+  }
+  const int ty = y + 114, th = bot - ty - 1;               // 下の台形と穴
+  gx->fillTriangle(50, bot - 2, 58, ty, 58, bot - 2, dark);
+  gx->fillTriangle(190, bot - 2, 182, ty, 182, bot - 2, dark);
+  gx->fillRect(58, ty, 125, th, dark);
+  for (int k = 0; k < 4; k++) {
+    static const int16_t HX[4] = { 74, 98, 142, 166 };
+    gx->fillCircle(HX[k], ty + th / 2, k == 0 || k == 3 ? 4 : 3, COL_BG);
+  }
+  casShell = true;
+  casShownR[0] = -1;
+}
+
+// ラベルの字(k = 0 曲名、1 アーティスト)
+void casDrawText(int k) {
+  const int y = casY() + (k ? 30 : 11);
+  const uint16_t col = k ? CAS_INK2 : CAS_INK;
+  LovyanGFX* g = casLbl ? (LovyanGFX*)casLbl : gx;
+  const int x0 = casLbl ? 0 : CAS_LX, y0 = casLbl ? 0 : y;
+  g->fillRect(x0, y0, CAS_LW, 17, CAS_PAPER);
+  g->setFont(&fonts::lgfxJapanGothic_16);
+  g->setTextDatum(top_left);
+  g->setTextColor(col);
+  if (!casLbl) { g->drawString(fitEllipsis(casText[k], CAS_LW), x0, y0); return; }
+  g->drawString(casText[k], casMax[k] ? -casOff[k] : 0, 0);
+  casLbl->pushSprite(gx, CAS_LX, y);
+}
+
+// 曲が変わった・描き直すとき(drawTitle から)
+void casDrawLabel(const String& title, const String& artist, bool ok) {
+  if (!casShell) casDrawShell();
+  if (!casLbl) {
+    casLbl = new LGFX_Sprite(&lcd);
+    casLbl->setPsram(true);
+    casLbl->setColorDepth(16);
+    if (!casLbl->createSprite(CAS_LW, 17)) { delete casLbl; casLbl = nullptr; }
+  }
+  casText[0] = title;
+  casText[1] = artist;
+  lcd.setFont(&fonts::lgfxJapanGothic_16);
+  for (int k = 0; k < 2; k++) {
+    int over = lcd.textWidth(casText[k]) - CAS_LW;
+    casMax[k] = over > 0 ? over + 4 : 0;
+    casOff[k] = 0;
+    casHold[k] = millis() + 1500;
+    casEnd[k] = false;
+    casDrawText(k);
+  }
+  if (!casTall()) return;
+  const int y = casY() + casH() + 8;   // 320 の液晶: 下に大きな曲名とアーティスト
+  gx->fillRect(0, y, 240, casTimeY() - y, COL_BG);
+  gx->setTextDatum(top_center);
+  gx->setFont(&fonts::lgfxJapanGothic_24);
+  lcd.setFont(&fonts::lgfxJapanGothic_24);   // fitEllipsis は lcd の字の幅で測る
+  gx->setTextColor(ok ? COL_TEXT : COL_ERR);
+  gx->drawString(fitEllipsis(title, 228), 120, y);
+  gx->setFont(&fonts::lgfxJapanGothic_16);
+  lcd.setFont(&fonts::lgfxJapanGothic_16);
+  gx->setTextColor(COL_LABEL);
+  gx->drawString(fitEllipsis(artist, 228), 120, y + 28);
+}
+
 // 曲名(拡張子を除く)と「何曲目/曲数」
 void drawTitle(int pos) {
   String name;
@@ -2719,7 +2981,9 @@ void drawTitle(int pos) {
       t = glyphFix(tagInfo->title);
       ar = glyphFix(tagInfo->artist);
     }
-    if (clLyLayout()) {                // step65: 歌詞の間は曲名 1行、アーティストと時間を同じ行に(長ければ流す)
+    if (casViewOn()) {                 // step167: カセットのラベルに
+      casDrawLabel(t, ar, ok);
+    } else if (clLyLayout()) {         // step65: 歌詞の間は曲名 1行、アーティストと時間を同じ行に(長ければ流す)
       clScrollSet(t, ar);
     } else {
       int bt = clBodyTop(), dy = bt - 26;   // step66: 見出しのあるスタイルは 2 下げる
@@ -3396,6 +3660,14 @@ int* setVar(int i) {
     case SET_ALK: return &setAlK;
     case SET_BTW: return &setBtw;      // step146
     case SET_JACK: return &setJack;    // step149
+    case SET_CAS: return &setCas;      // step166
+    case SET_CASG: return &setCasG;
+    case SET_CASW: return &setCasW;
+    case SET_CASV: return &setCasV;    // step167
+    case SET_CASF: return &setCasF;
+    case SET_CASH: return &setCasH;
+    case SET_BTIO: return &setBtIo;    // step168
+    case SET_BTL: return &setBtL;
     default:      return &setAuto;
   }
 }
@@ -3438,6 +3710,11 @@ int setCount(int i) {
     case SET_ALK: return ALK_COUNT;
     case SET_BTW: return BTW_COUNT;    // step146
     case SET_JACK: return JACK_COUNT;  // step149
+    case SET_CAS: case SET_CASG: case SET_CASW: return 2;   // step166
+    case SET_CASV: return 2;           // step167
+    case SET_CASF: case SET_CASH: return 3;
+    case SET_BTIO: return 3;           // step168
+    case SET_BTL: return 2;
     default:      return AUTO_COUNT;
   }
 }
@@ -3480,6 +3757,9 @@ int setDefault(int i) {
     case SET_ALK: return 0;
     case SET_BTW: return 1;            // step146: 探さない
     case SET_JACK: return JACK_ALL;    // step149: 止める+ボタン
+    case SET_CAS: return 0;            // step166: オフ
+    case SET_CASG: case SET_CASW: case SET_CASV: case SET_CASF: case SET_CASH: return 1;   // step167
+    case SET_BTIO: case SET_BTL: return 0;   // step168
     default:      return AUTO_DEF;
   }
 }
@@ -3528,6 +3808,9 @@ void loadSettings() {
   int bswp = pref.getUChar("bswp", 0);          // step138
   int btw = pref.getUChar("btw", 1);            // step146
   int jack = pref.getUChar("jack", JACK_ALL);  // step149
+  int cass = pref.getUChar("cas", 0), casg = pref.getUChar("casg", 1), casw = pref.getUChar("casw", 1);   // step166
+  int casv = pref.getUChar("casv", 1), casf = pref.getUChar("casf", 1), cash = pref.getUChar("cash", 1);   // step167
+  int btio = pref.getUChar("btio", 0), btlg = pref.getUChar("btlg", 0);   // step168
   int ledm = pref.getUChar("ledm", LM_ALL);     // step140
   int alm = pref.getUChar("alm", al::M_OFF), alh = pref.getUChar("alh", 7), alt = pref.getUChar("alt", 0), alv = pref.getUChar("alv", ALV_DEF);   // step141
   int als = pref.getUChar("als", ALS_RESUME), alk = pref.getUChar("alk", 0);   // step142
@@ -3591,6 +3874,14 @@ void loadSettings() {
   setBswp = bswp < 2 ? bswp : 0;                 // step138
   setBtw  = btw < BTW_COUNT ? btw : 1;           // step146
   setJack = jack < JACK_COUNT ? jack : JACK_ALL;  // step149
+  setCas  = cass < 2 ? cass : 0;                 // step166
+  setCasG = casg < 2 ? casg : 1;
+  setCasW = casw < 2 ? casw : 1;
+  setCasV = casv < 2 ? casv : 1;                 // step167
+  setCasF = casf < 3 ? casf : 1;
+  setCasH = cash < 3 ? cash : 1;
+  setBtIo = btio < 3 ? btio : 0;                 // step168
+  setBtL  = btlg < 2 ? btlg : 0;
   setLedM = ledm < LM_COUNT ? ledm : LM_ALL;     // step140
   setAlm = alm < al::M_COUNT ? alm : al::M_OFF;  // step141
   setAlH = alh < 24 ? alh : 7;
@@ -3637,6 +3928,9 @@ void printSettings() {
   Serial.printf("設定(step138): 十字キー=%s 戻る・メニュー=%s\n", KEYM_NAMES[setKeyM], BSWP_NAMES[setBswp]);
   Serial.printf("設定(step146): 有線のとき BT=%s\n", BTW_NAMES[setBtw]);
   Serial.printf("設定(step149): 有線イヤホン=%s\n", JACK_NAMES[setJack]);
+  Serial.printf("設定(step166): カセットモード=%s 始め・止めの音=%s 巻き戻し・早送り=%s\n", CAS_NAMES[setCas], CAS_NAMES[setCasG], CAS_NAMES[setCasW]);
+  Serial.printf("設定(step167): カセットの画面=%s ゆれ=%s サー音=%s\n", CAS_NAMES[setCasV], CASF_NAMES[setCasF], CASH_NAMES[setCasH]);
+  Serial.printf("設定(step168): BT の番号の決め方=%s BT の記録=%s\n", BTIO_NAMES[setBtIo], CAS_NAMES[setBtL]);
   Serial.printf("設定(step140): LED=%s 青=%s 緑=%s 赤=%s\n", LM_NAMES[setLedM], LR_NAMES[setLed[0]], LR_NAMES[setLed[1]], LR_NAMES[setLed[2]]);
   Serial.printf("設定(step141): アラーム=%s %d:%02d 音量 %d%%\n", ALM_NAMES[setAlm], setAlH, setAlT * AL_STEP_MIN, ALV_PCT[setAlV]);
   Serial.printf("設定(step142): 鳴らすもの=%s(%s)アラーム音=%s\n", ALS_NAMES[setAls], alPath.length() ? alPath.c_str() : "選んでいない", ALK_NAMES[setAlK]);
@@ -3705,6 +3999,14 @@ void saveSettings() {
   pref.putUChar("bswp", setBswp);                    // step138
   pref.putUChar("btw", setBtw);                      // step146
   pref.putUChar("jack", setJack);                    // step149
+  pref.putUChar("cas", setCas);                      // step166
+  pref.putUChar("casg", setCasG);
+  pref.putUChar("casw", setCasW);
+  pref.putUChar("casv", setCasV);                    // step167
+  pref.putUChar("casf", setCasF);
+  pref.putUChar("cash", setCasH);
+  pref.putUChar("btio", setBtIo);                    // step168
+  pref.putUChar("btlg", setBtL);
   pref.putUChar("ledm", setLedM);                    // step140
   pref.putUChar("ledb", setLed[0]);
   pref.putUChar("ledg", setLed[1]);
@@ -3818,6 +4120,8 @@ void powerOff(const char* why) {
   saveResume();
   saveSettings();                      // step23: 値を変えている途中で切ったとき
   blogNote(why);                       // step85: 電池の記録に理由を書く
+  btLogf("電源を切る: %s", why);       // step168
+  btLogTick(true);
   setLeds(0);
   lcd.setBrightness(blNormal());
   lcd.fillScreen(COL_BG);
@@ -4803,7 +5107,12 @@ void forgetBtDevice(const uint8_t* addr) {
     btVersion = btVersion + 1;
   }
   portEXIT_CRITICAL(&btMux);
-  if (k >= 0) saveBtDevices();
+  if (k >= 0) {
+    saveBtDevices();
+    esp_bd_addr_t a;                   // step168: ペアリングの鍵も消す(次は番号からやり直せる)
+    memcpy(a, addr, ESP_BD_ADDR_LEN);
+    esp_bt_gap_remove_bond_device(a);
+  }
 }
 
 // 今つながっている機器の、絶対音量の対応を覚える
@@ -5194,12 +5503,13 @@ const int LIC_N = sizeof(LIC_LINES) / sizeof(LIC_LINES[0]);
 //   step90: SE_PLAY + PR_xxx = 再生の行(シャッフル・リピート・スリープタイマー。決定で次の値へ)
 const int SE_GROUP = 100, SE_INFO = 200, SE_PLAY = 300, SE_CLK = 400, SE_RX = 500;   // step151: SE_RX = BT 受信機モードに入る行   // step150: SE_CLK + CK_xxx = 時計の行
 const int PR_SHUF = 0, PR_REP = 1, PR_SLEEP = 2;
-const int GS_TOP = 0, GS_SCREEN = 1, GS_SCRTIME = 2, GS_SOUND = 3, GS_XF = 4, GS_CTRL = 5, GS_POWER = 6, GS_PLAY = 7, GS_VIZ = 8, GS_LED = 9, GS_ALM = 10, GS_CLOCK = 11, GS_COUNT = 12;   // step150: 時計   // step141: アラーム。   // step140: LED
+const int GS_TOP = 0, GS_SCREEN = 1, GS_SCRTIME = 2, GS_SOUND = 3, GS_XF = 4, GS_CTRL = 5, GS_POWER = 6, GS_PLAY = 7, GS_VIZ = 8, GS_LED = 9, GS_ALM = 10, GS_CLOCK = 11, GS_CAS = 12, GS_BT = 13, GS_COUNT = 14;   // step168: Bluetooth   // step166: カセット   // step150: 時計   // step141: アラーム。   // step140: LED
 const int IP_SDUP = 0, IP_INFO = 1, IP_LIC = 2, IP_COUNT = 3;   // step145: ライセンス
-const int SG_MAX = 12;                 // step150: 一番上が 11行。step151: 12行
+const int SG_MAX = 14;                 // step168: 14行。step166: 13行
+//                 // step150: 一番上が 11行。step151: 12行
 struct SetGroup { const char* name; int8_t parent; int8_t icon; uint8_t n; int16_t rows[SG_MAX]; };
 const SetGroup SET_GROUPS[GS_COUNT] = {
-  { "設定", -1, IC_GEAR, 12, { SE_GROUP + GS_PLAY, SE_GROUP + GS_ALM, SE_GROUP + GS_CLOCK, SE_RX, SE_GROUP + GS_SCREEN, SE_GROUP + GS_VIZ, SE_GROUP + GS_SOUND, SE_GROUP + GS_CTRL,
+  { "設定", -1, IC_GEAR, 14, { SE_GROUP + GS_PLAY, SE_GROUP + GS_ALM, SE_GROUP + GS_CLOCK, SE_RX, SE_GROUP + GS_SCREEN, SE_GROUP + GS_VIZ, SE_GROUP + GS_SOUND, SE_GROUP + GS_CAS, SE_GROUP + GS_BT, SE_GROUP + GS_CTRL,
                               SE_GROUP + GS_POWER, SE_INFO + IP_SDUP, SE_INFO + IP_INFO, SE_INFO + IP_LIC } },   // step145: ライセンス   // step90: 再生 > を一番上に。step94: 視覚化 >
   { "画面", GS_TOP, IC_SCREEN, 9, { SET_BL, SET_STYLE, SET_THEME, SET_ANIM, SET_ARTV, SET_BATV, SET_TOPC, SE_GROUP + GS_SCRTIME, SE_GROUP + GS_LED } },   // step140: LED >   // step135: 上に出すもの。step128: 動き   // step94: 視覚化の拍は「視覚化」へ
   { "画面の時間", GS_SCREEN, IC_MOON, 4, { SET_DIM, SET_OFF, SET_DIMU, SET_OFFU } },
@@ -5212,6 +5522,8 @@ const SetGroup SET_GROUPS[GS_COUNT] = {
   { "LED", GS_SCREEN, IC_SUN, 4, { SET_LEDM, SET_LEDB, SET_LEDG, SET_LEDR } },   // step140
   { "アラーム", GS_TOP, IC_CLOCK, 6, { SET_ALM, SET_ALH, SET_ALT, SET_ALV, SET_ALS, SET_ALK } },   // step141。step142: 鳴らすもの・アラーム音
   { "時計", GS_TOP, IC_CLOCK, 6, { SE_CLK + 0, SE_CLK + 1, SE_CLK + 2, SE_CLK + 3, SE_CLK + 4, SE_CLK + 5 } },   // step150: 年・月・日・時・分・合わせる
+  { "カセット", GS_TOP, IC_CASSETTE, 6, { SET_CAS, SET_CASV, SET_CASG, SET_CASW, SET_CASF, SET_CASH } },   // step166。step167: 画面・ゆれ・サー音
+  { "Bluetooth", GS_TOP, IC_BT, 2, { SET_BTIO, SET_BTL } },   // step168
 };
 // 情報の画面の 2ページ(行は INFO_xxx)。SD と更新 = 決定で何かが起きる行、情報 = 見るだけの行
 const int IP_MAX = 12;                 // step135: 時計の行で 1つ増えた
@@ -5496,6 +5808,12 @@ String setValueText(int i) {
     case SET_BLOG: return BLOG_NAMES[setBLog];    // step85
     case SET_BTW:  return BTW_NAMES[setBtw];      // step146
     case SET_JACK: return JACK_NAMES[setJack];    // step149
+    case SET_CAS: case SET_CASG: case SET_CASW: return CAS_NAMES[*setVar(i)];   // step166
+    case SET_CASV: return CAS_NAMES[setCasV];   // step167
+    case SET_CASF: return CASF_NAMES[setCasF];
+    case SET_CASH: return CASH_NAMES[setCasH];
+    case SET_BTIO: return BTIO_NAMES[setBtIo];   // step168
+    case SET_BTL: return CAS_NAMES[setBtL];
     default:       return autoOffMin() == 0 ? String("しない") : String(autoOffMin()) + "分";
   }
 }
@@ -5664,7 +5982,7 @@ void rowText(int i, String& s, uint16_t& col) {
                                                  IC_SPEAKER, IC_SPEAKER, IC_SPEAKER, IC_SPEAKER, IC_SPEAKER, IC_WIRED,
                                                  IC_BT, IC_FFWD, IC_FFWD, IC_KEYS, IC_CLOCK, IC_POWER, IC_WIFI, IC_INFO, IC_BARS, IC_BARS, IC_BARS, IC_SCREEN, IC_CLOCK,
                                                  IC_KEYS, IC_KEYS, IC_SUN, IC_SUN, IC_SUN, IC_SUN, IC_CLOCK, IC_CLOCK, IC_CLOCK, IC_SPEAKER,
-                                                 0, 0, IC_BT, IC_KEYS };   // step149: 有線イヤホン。step146: 有線のとき BT(39・40 は step142 から 0 のまま)   // step141: アラーム。step140: LED。step138: 十字キー・戻る・メニュー   // step135: 上に出すもの。step128: 動き   // step99: 絵の広げ方。step98: 画面いっぱいの絵。step94: 下がる速さ   // step85: 電池の記録   // step30: SET_BL〜SET_INFO の順(step64 で並べ替え、step65 で電池、step75 でクロスフェード)
+                                                 0, 0, IC_BT, IC_KEYS, IC_CASSETTE, IC_PLAY, IC_REWIND, IC_SCREEN, IC_SPEAKER, IC_SPEAKER, IC_BT, IC_BT };   // step168: BT の番号・記録。   // step167: 画面・ゆれ・サー音。step166: カセット。step149: 有線イヤホン。step146: 有線のとき BT(39・40 は step142 から 0 のまま)   // step141: アラーム。step140: LED。step138: 十字キー・戻る・メニュー   // step135: 上に出すもの。step128: 動き   // step99: 絵の広げ方。step98: 画面いっぱいの絵。step94: 下がる速さ   // step85: 電池の記録   // step30: SET_BL〜SET_INFO の順(step64 で並べ替え、step65 で電池、step75 でクロスフェード)
     rowIcon = SET_ICONS[i];
     switch (i) {
       case SET_BL:   s = "明るさ"; break;
@@ -5707,6 +6025,14 @@ void rowText(int i, String& s, uint16_t& col) {
       case SET_BLOG: s = "電池の記録"; break;     // step85
       case SET_BTW:  s = "有線のとき BT"; break;  // step146
       case SET_JACK: s = "有線イヤホン"; break;   // step149
+      case SET_CAS:  s = "カセットモード"; break;   // step166
+      case SET_CASG: s = "始め・止めの音"; break;
+      case SET_CASW: s = "巻き戻し・早送り"; break;
+      case SET_CASV: s = "カセットの画面"; break;   // step167
+      case SET_CASF: s = "ゆれ"; break;
+      case SET_CASH: s = "サー音"; break;
+      case SET_BTIO: s = "番号の決め方"; break;   // step168
+      case SET_BTL:  s = "BT の記録"; break;
       case SET_FKEYS: s = "ファンクションキー"; rowTag = SUB_MARK; return;   // step24
       case SET_WIFI: s = "Wi-Fi モード"; rowTag = "決定で入る"; return;     // step51
       default:       s = "情報"; rowTag = SUB_MARK; return;
@@ -6953,6 +7279,7 @@ void histTick() {
       return;
     }
   }
+  if (casActive) { lastPb = pb; return; }   // step166: 巻き戻し・早送りで動いた分は、聞いた時間に数えない
   if (pb < lastPb) {
     if (pb < 5 * BYTES_PER_SEC) { heard = 0; counted = false; }   // 頭に戻った(1曲リピート・前へ)
   } else if (pb - lastPb < 2 * BYTES_PER_SEC) {
@@ -7760,7 +8087,7 @@ uint32_t pdSignature() {
          ((uint32_t)(pitchSemi + 8) << 12) | ((uint32_t)eqPreset << 17) |
          ((uint32_t)sleepSel << 20) ^ (sleepShownNum() << 24) ^   // step26: タイマーの残り(出している数が変わったら)
          ((uint32_t)dispMode << 28) ^                            // step33: 時間の所に出すもの
-         (favNow == 1 ? 1u << 31 : 0u);                          // step158
+         (favNow == 1 ? 1u << 31 : 0u) ^ (setCas ? 0x00A50000u : 0u);   // step158、step166
 }
 
 // 今の値つきの名前(プルダウンの行・知らせに出す)
@@ -7776,7 +8103,9 @@ String actionText(int a) {
     case FA_EQNEXT: return String("EQ: ") + EQ_NAMES[eqPreset];
     case FA_SLEEP:  return "タイマー: " + sleepText();   // step26
     case FA_FAV:    return favNow == 1 ? "お気に入り: 入" : "お気に入り: なし";   // step158
+    case FA_CASS:   return setCas ? "カセット: オン" : "カセット: オフ";   // step166
     case FA_DISPLAY:                                       // step33: 時間の所に出すもの
+      if (casViewOn()) return String("表示: ") + DM_NAMES[dispMode] + "(カセット中)";   // step167: 今は出ない
       return String("表示: ") + DM_NAMES[dispMode] + ((dispMode == DM_LYRICS && lyCount == 0) ||
              (dispMode == DM_ART && artIdx == curIdx && artQVer == queueVersion && !artReady) ? "(この曲は無し)" : "");
     default:        return faName(a);   // step27
@@ -7850,7 +8179,7 @@ void drawFkBar() {
 
 // 1つの操作の結果を 1.5秒出す(再生画面なら下の段、一覧なら見出し)
 void fkNotice(const String& m) {
-  if (alRing) return;                  // step141: アラームの画面の上には出さない
+  if (prOpen || alRing) return;                  // step141: アラームの画面の上には出さない
   if (rxMode) { rxNotice(m); return; } // step156
   fkMsg = m;
   fkMsgAt = millis();
@@ -8056,6 +8385,11 @@ bool runAction(int a) {
     case FA_SLEEP:   sleepSet(sleepSel + 1); break;   // step26: 次の時間へ
     case FA_DISPLAY:                                    // step33: 時間 → 歌詞 → スペクトラム → 波形 → 時間(覚えておく)
       dispMode = (dispMode + 1) % DM_COUNT;
+      setDirty = true;
+      saveSettings();
+      break;
+    case FA_CASS:                                       // step166(覚えておく)
+      setCas = !setCas;
       setDirty = true;
       saveSettings();
       break;
@@ -10643,6 +10977,7 @@ bool lyShown() { return dispMode == DM_LYRICS && lyCount > 0; }
 
 // step33: 時間の所に今出しているもの(DM_xxx)。歌詞を選んでいても、その曲に歌詞が無ければ時間
 int areaMode() {
+  if (casViewOn()) return DM_CASS;     // step167
   if (dispMode == DM_LYRICS) return lyCount > 0 ? DM_LYRICS : DM_TIME;
   if (dispMode == DM_ART)              // step58: 絵が無い曲・読んでいる間は時間。step59: 小さく出すときだけ DM_ART
     return artReady && setArtV == ART_V_SMALL && artSprSize == artWantSize() ? DM_ART : DM_TIME;
@@ -11010,6 +11345,15 @@ void drawTimeSmall(uint32_t sec, uint32_t totalSec) {
   lcd.setFont(&fonts::Font2);
   lcd.setTextDatum(top_right);
   lcd.setTextColor(COL_LABEL, COL_BG);
+  if (casViewOn()) {                   // step167: カセットの下の真ん中
+    gx->setFont(&fonts::Font2);
+    gx->setTextDatum(top_center);
+    gx->setTextColor(COL_LABEL, COL_BG);
+    gx->setTextPadding(130);
+    gx->drawString(buf, 120, casTimeY());
+    gx->setTextPadding(0);
+    return;
+  }
   lcd.setTextPadding(clLyLayout() ? 108 : 110);   // step65: 歌詞の間はアーティストと同じ行
   lcd.drawString(buf, 232, clLyLayout() ? clLyRowY() + 1 : clLook() ? CL_SMALL_Y : curStyle == STY_BIG ? 170 : 202);   // step64: クラシックは歌詞などのすぐ上
   lcd.setTextPadding(0);
@@ -11017,6 +11361,7 @@ void drawTimeSmall(uint32_t sec, uint32_t totalSec) {
 
 // 歌詞を出す/出さないを変えたとき、時間の場所と歌詞の場所を消す
 void clearLyricsArea() {
+  casShell = false;                    // step167
   // step64: バーの下の段は消さない。step65: 歌詞の間は曲名の形も変わるので上も消す。step66: 見出しとバーは消さない
   if (clLook()) lcd.fillRect(0, clBodyTop(), 240, clAreaEnd() - clBodyTop(), COL_BG);
   else if (curStyle != STY_BIG) lcd.fillRect(0, 202, 240, 16, COL_BG);
@@ -11687,6 +12032,7 @@ bool lsAllowed() {
   else if (m4aTesting) w = "M4A の試験";
   else if (jktJob.state != 0 || (screen == SCR_LIST && listKind == L_JACKET)) w = "ジャケット";   // step163
   else if (modeReq >= 0) w = "出力の切り替え";
+  else if (casActive || casWind != 0) w = "巻き戻し・早送り";   // step166
   else if (readerStop || !ldTable || !ldLock) w = "止める";
   // step121: BT がつなぐ途中・つながって LS_BT_QUIET_MS の間は休む(その間は内蔵 RAM が一時的に 約20KB 減る。runner 0209 で
   //   まとめて測るの最中につながると最小 12676)。休むと lsTask は 0.2秒以内に後片付けをして消え、内蔵 RAM を返す
@@ -13232,7 +13578,7 @@ uint32_t seekToPcm(uint32_t pcm) {
     vr::reset();
     playedBytes = ok ? frames * 4 : 0;
     readPcm = playedBytes;             // step75
-    Serial.printf("%lu秒から再生します(FLAC)\n", (unsigned long)(playedBytes / BYTES_PER_SEC));
+    if (!casActive) Serial.printf("%lu秒から再生します(FLAC)\n", (unsigned long)(playedBytes / BYTES_PER_SEC));
     return dataSize;
   }
   if (curIsM4a) {                      // step97: 1つ前のかたまりからデコードして、目的のサンプルまで捨てる(ずれない)
@@ -13245,7 +13591,7 @@ uint32_t seekToPcm(uint32_t pcm) {
     playedBytes = ok ? frames * 4 : 0;
     if (!ok) m4aDec.rewind();
     readPcm = playedBytes;
-    Serial.printf("%lu秒から再生します(M4A)\n", (unsigned long)(playedBytes / BYTES_PER_SEC));
+    if (!casActive) Serial.printf("%lu秒から再生します(M4A)\n", (unsigned long)(playedBytes / BYTES_PER_SEC));
     return dataSize;
   }
   if (curIsOgg) {                      // step106: stb_vorbis がページを探して、目的のサンプルまで捨てる(ずれない)。step107: Opus は ogg.cpp が 80ms 前のページから
@@ -13258,7 +13604,7 @@ uint32_t seekToPcm(uint32_t pcm) {
     vr::reset();
     playedBytes = ok ? frames * 4 : 0;
     readPcm = playedBytes;
-    Serial.printf("%lu秒から再生します(Ogg %s、%lums%s)\n", (unsigned long)(playedBytes / BYTES_PER_SEC), ogv::codecName(oggDec.codec()), (unsigned long)(millis() - t0),
+    if (!casActive) Serial.printf("%lu秒から再生します(Ogg %s、%lums%s)\n", (unsigned long)(playedBytes / BYTES_PER_SEC), ogv::codecName(oggDec.codec()), (unsigned long)(millis() - t0),
                   ok ? "" : "。飛べなかったので頭から");
     return dataSize;
   }
@@ -13279,7 +13625,7 @@ uint32_t seekToPcm(uint32_t pcm) {
   audioFile.seek(dataStart + off);
   playedBytes = pcm;
   readPcm = pcm;                       // step75
-  Serial.printf("%lu秒から再生します\n", (unsigned long)(pcm / BYTES_PER_SEC));
+  if (!casActive) Serial.printf("%lu秒から再生します\n", (unsigned long)(pcm / BYTES_PER_SEC));
   return dataSize - off;
 }
 
@@ -13322,6 +13668,93 @@ uint32_t seekBy(int sec, uint32_t remaining) {
   return remaining;
 }
 
+// ---------------- step166: カセットモード(出力側) ----------------
+bool casGlideOn() { return setCas && setCasG; }
+// 止めたあと、まだ止まりきっていない(音を出し続ける)。長く呼ばれていなければ、もう終わったことにする
+bool casTail() { return paused && casGlideOn() && casG.rate > 0 && millis() - casFillAt <= 200; }
+
+// audioBuf から取り出して out に入れる(BT のコールバック・i2sTask から)。返すのは音の入ったバイト数(残りは呼ぶ側で 0 に)
+size_t casFill(int16_t* out, size_t frames) {
+  static int16_t src[(cas::TAPS + cas::BLK + 4) * 2];   // step167: 頭の 8フレームは前の続き
+  bool run = !paused, on = casGlideOn();
+  uint32_t now = millis();
+  if (!run && now - casFillAt > 200) casG.rate = 0;
+  casFillAt = now;
+  casG.wow = setCas ? setCasF : 0;     // step167
+  const int hiss = setCas ? setCasH : 0;
+  if (!on) casG.rate = run ? cas::ONE : 0;
+  if (casClear) {
+    casClear = casVaried = false;
+    casPrime = true;
+    memset(casG.h, 0, sizeof(casG.h));
+    casG.lp[0] = casG.lp[1] = 0;
+  }
+  if (!run && casG.rate == 0) return 0;
+  if (run && casG.rate == cas::ONE && !casG.wow) {  // ふつうの速さ: 今まで通り、そのまま流す
+    size_t need = frames * 4, at = 0;
+    if (casVaried && frames >= 8) {    // 受け取ってある 4フレームを先に(段差を作らない)
+      casVaried = false;
+      memcpy(out, casG.h + 8, 16);
+      at = 16;
+    }
+    size_t got = xStreamBufferReceive(audioBuf, (uint8_t*)out + at, need - at, 0);
+    if (got < need - at) underruns = underruns + 1;
+    advancePlayed(got);
+    int n = (int)((at + got) / 4);
+    cas::remember(casG, out, n);
+    casPrime = true;
+    cas::addHiss(casZ, hiss, casG.rate, out, n);
+    return at + got;
+  }
+  if (run && casG.rate == 0) {         // 動き出す前: 少したまるのを待つ(長くて 0.5秒)
+    if (!casWaiting) { casWaiting = true; casWaitAt = now; }
+    if (xStreamBufferBytesAvailable(audioBuf) < 8192 && now - casWaitAt < 500) return 0;
+  }
+  casWaiting = false;
+  size_t used = 0;
+  bool lack = false;
+  if (casPrime) {
+    casPrime = false;
+    size_t got = xStreamBufferReceive(audioBuf, casG.h + 8, 16, 0);
+    if (got < 16) { memset((uint8_t*)(casG.h + 8) + got, 0, 16 - got); lack = true; }
+    used += got;
+  }
+  for (size_t done = 0; done < frames;) {
+    int n = frames - done < (size_t)cas::BLK ? (int)(frames - done) : cas::BLK;
+    size_t k = (size_t)cas::need(casG, run, n) * 4;
+    int16_t* in = src + cas::TAPS * 2;
+    size_t got = k ? xStreamBufferReceive(audioBuf, in, k, 0) : 0;
+    if (got < k) { memset((uint8_t*)in + got, 0, k - got); lack = true; }
+    used += got;
+    cas::render(casG, run, src, out + done * 2, n);
+    cas::addHiss(casZ, hiss, casG.rate, out + done * 2, n);
+    done += n;
+  }
+  casVaried = true;
+  if (lack) underruns = underruns + 1;
+  advancePlayed(used);
+  return frames * 4;
+}
+
+// 巻き戻し・早送りの切れ端を鳴らす。次が間に合わなければ、同じ切れ端をもう一度
+void casWindFill(int16_t* out, size_t frames) {
+  casFillAt = millis();
+  casClear = true;                     // step167
+  for (size_t i = 0; i < frames; i++, out += 2) {
+    if (casCur >= 0 && !casQuiet && cas::windFrame(casSnip[casCur], CAS_SNIP, casCurPos, casCurStep, casRev, out)) continue;
+    int nx = casNext;
+    if (nx >= 0) {
+      casCur = nx;
+      casCurStep = casNextStep;
+      casNext = -1;
+    } else if (casCur >= 0 && !casQuiet) {
+      casRepeats = casRepeats + 1;
+    }
+    casCurPos = 0;
+    out[0] = out[1] = 0;
+  }
+}
+
 // 今の出力先が audioBuf から読み続けているか(BTは未接続ならコールバックが呼ばれない)
 bool consumerActive() {
   // step92: 流れを止めている間も BT のコールバックは呼ばれない
@@ -13343,12 +13776,16 @@ void btRestUpdate() {
 void btStreamUpdate() {
   static uint32_t idleSince = 0;
   static bool wasIdle = false;           // (idleSince を 0 で「なし」にすると、millis() が偶数のとき now|1 が now より先になり、すぐ止めていた)
-  bool idle = a2dp_source.is_connected() && (paused || noPlayable || outputMode != OUT_BT) && modeReq < 0 && !muting
+  bool idle = a2dp_source.is_connected() && (paused || noPlayable || outputMode != OUT_BT) && modeReq < 0 && !muting && !casActive   // step166: 巻き戻し・早送りの音
               && !(alTone && outputMode == OUT_BT);   // step142: アラーム音を出している間は止めない
   uint32_t now = millis();
   if (idle && !wasIdle) idleSince = now;
   wasIdle = idle;
   bool want = idle && now - idleSince >= BT_HOLD_MS;
+  if (!want && a2dp_source.resumeWant) {   // step168: 戻している途中。断られていたら頼み直す
+    static uint32_t kickAt = 0;
+    if (now - kickAt >= 250) { kickAt = now; a2dp_source.command(BT_CMD_STREAM); }
+  }
   if (want == a2dp_source.streamHold) return;
   a2dp_source.streamHold = want;
   a2dp_source.command(BT_CMD_STREAM);
@@ -13638,10 +14075,19 @@ void applyModeReq() {
 // step22: イコライザーは出力側に移した(step21 はここで積む前にかけていた)
 // step75: ためてよい量は fillLimit まで(ふだん 64KB、クロスフェードの準備の間だけ多く)
 bool pushRaw(const uint8_t* p, size_t n) {
+  if (casActive) {                     // step166: 巻き戻し・早送りの間は、積まずに切れ端へ
+    if (!casCapOn) return false;
+    uint32_t f = n / 4;
+    if (f > CAS_SNIP - casCapN) f = CAS_SNIP - casCapN;
+    memcpy(casSnip[casCapTo] + casCapN * 2, p, f * 4);
+    casCapN += f;
+    if (casCapN >= CAS_SNIP) casCapOn = false;
+    return casCapOn;                   // いっぱいになったら、残りは捨ててもらう
+  }
   if (xStreamBufferBytesAvailable(audioBuf) + n > fillLimit || xStreamBufferSpacesAvailable(audioBuf) < n) {
     uint32_t t0 = micros();            // step18: 待った時間を数える
     while (xStreamBufferBytesAvailable(audioBuf) + n > fillLimit || xStreamBufferSpacesAvailable(audioBuf) < n) {
-      if (switchReq >= 0 || seekReq != 0 || readerStop) { tmWait = tmWait + (micros() - t0); return false; }
+      if (switchReq >= 0 || seekReq != 0 || readerStop || casWind != 0) { tmWait = tmWait + (micros() - t0); return false; }
       applyModeReq();            // 一時停止中でも出力先は切り替えられるように
       vTaskDelay(pdMS_TO_TICKS(5));
     }
@@ -14316,6 +14762,130 @@ void mp3DataBody(MP3FrameInfo &info, short *pcm, size_t len) {
   mt::feed(pcm, n, mp3Emit);
 }
 
+// ---------------- step166: 巻き戻し・早送り(読み込みタスクだけが使う) ----------------
+// やめる(曲を変えたとき。位置は合わせない)
+void casWindAbort() {
+  if (!casActive) return;
+  casWind = 0;
+  casCapOn = false;
+  stopConsumer();
+  casOutOn = false;
+  casNext = casCur = -1;
+  casG.rate = 0;
+  casActive = false;
+  muting = false;
+}
+
+bool casWindBegin(int dir) {
+  if (totalPcm == 0 || curPos < 0) return false;
+  for (int k = 0; k < 2; k++) {
+    if (!casSnip[k]) casSnip[k] = (int16_t*)heap_caps_malloc(CAS_SNIP * 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!casSnip[k]) { Serial.println("カセット: メモリが足りません"); return false; }
+  }
+  stopConsumer();
+  xStreamBufferReset(audioBuf);
+  xfReset();
+  if (pendingSwitch) { applyPending(); playedBytes = 0; }   // seekBy と同じ: 次の曲の頭から
+  boundaryLeft = 0;
+  ldStop();
+  casDir = dir;
+  casTarget = playedBytes;
+  casBeginAt = casMoveAt = millis();
+  casState = 0;
+  casCostMs = 0;
+  casPieces = casCostSum = casCostMax = 0;
+  casRepeats = 0;
+  casNext = casCur = -1;
+  casQuiet = false;
+  casRev = dir < 0;
+  casCapOn = false;
+  casActive = true;
+  casOutOn = true;
+  muting = false;
+  Serial.printf("カセット: %s(%lu秒から)\n", dir < 0 ? "巻き戻し" : "早送り", (unsigned long)(playedBytes / BYTES_PER_SEC));
+  return true;
+}
+
+// 離した・終わりまで来た: 今の位置から普通の再生に戻す
+uint32_t casWindEnd(uint32_t remaining) {
+  casWind = 0;
+  casCapOn = false;
+  stopConsumer();
+  casOutOn = false;
+  casNext = casCur = -1;
+  casG.rate = 0;                       // 鳴らしていたなら、そこから動き出す(始め・止めの音がオフなら すぐ)
+  casActive = false;
+  playedBytes = (uint32_t)casTarget;
+  Serial.printf("カセット: おわり(%.1f秒、切れ端 %lu、用意 平均 %lums 最大 %lums、くり返し %lu)\n", (millis() - casBeginAt) / 1000.0f,
+                (unsigned long)casPieces, (unsigned long)(casPieces ? casCostSum / casPieces : 0), (unsigned long)casCostMax, (unsigned long)casRepeats);
+  return seekBy(0, remaining);         // muting を戻すのも seekBy
+}
+
+// readerTask の 1回ごと。true なら、この回はデコードしない(次の回へ)
+bool casWindRun(uint32_t& remaining) {
+  int w = casWind;
+  if (!casActive) {
+    if (w == 0) return false;
+    if (!casWindBegin(w)) { casWind = 0; return false; }
+  }
+  if (w != casDir) { remaining = casWindEnd(remaining); return true; }
+  uint32_t now = millis();
+  if (casState == 1) {                 // 取り込み中
+    if (casCapOn && remaining > 0) return false;   // まだ: デコードを続ける
+    casCapOn = false;
+    if (casCapN < CAS_SNIP) memset(casSnip[casCapTo] + casCapN * 2, 0, (CAS_SNIP - casCapN) * 4);   // 曲の終わり
+    uint32_t cost = now - casPieceAt;
+    casCostMs = casCostMs ? (casCostMs * 3 + cost + 2) / 4 : cost;
+    casPieces++;
+    casCostSum += cost;
+    if (cost > casCostMax) casCostMax = cost;
+    // 鳴らす速さ: 用意にかかる時間(+ 余裕 15ms)より少し長く鳴るように。1.5〜3倍
+    uint32_t ms = casCostMs + 15, len = CAS_SNIP * 1000 / 44100;
+    uint32_t step = (uint32_t)(((uint64_t)len << 16) / ms);
+    casNextStep = step < 98304 ? 98304 : step > 196608 ? 196608 : step;
+    casQuiet = false;
+    casNext = casCapTo;
+    casPubAt = now;
+    casState = 2;
+    return true;
+  }
+  if (casState == 2) {                 // 出力側が取るのを待つ(つながっていないときは時間で進める)
+    if (casNext >= 0 && now - casPubAt < (consumerActive() ? 400u : 120u)) { vTaskDelay(pdMS_TO_TICKS(2)); return true; }
+    casNext = -1;
+    casState = 0;
+  }
+  // 次の所へ。動いた時間 × 8(2秒から 16、5秒から 32)
+  uint32_t held = now - casBeginAt;
+  int x = held < 2000 ? 8 : held < 5000 ? 16 : 32;
+  casTarget += (int64_t)casDir * (now - casMoveAt) * x * BYTES_PER_SEC / 1000;
+  casTarget &= ~(int64_t)3;
+  casMoveAt = now;
+  if (casTarget >= (int64_t)totalPcm) {   // 終わりまで来た: 次の曲へ
+    casTarget = totalPcm;
+    remaining = casWindEnd(remaining);
+    return true;
+  }
+  if (casTarget <= 0) {                // 頭まで戻った: 離すまで無音で待つ
+    casTarget = 0;
+    playedBytes = 0;
+    casQuiet = true;
+    vTaskDelay(pdMS_TO_TICKS(20));
+    return true;
+  }
+  const int64_t len = (int64_t)CAS_SNIP * 4;
+  int64_t from = casDir < 0 ? casTarget - len : casTarget;
+  if (from < 4096) from = 4096;        // seekToPcm は 0 を「飛ばない」として扱う
+  if (from >= (int64_t)totalPcm) from = (totalPcm - 4) & ~3u;
+  casCapTo = casCur == 0 ? 1 : 0;      // 鳴らしていない方へ
+  casCapN = 0;
+  casPieceAt = now;
+  remaining = seekToPcm((uint32_t)from);
+  playedBytes = (uint32_t)casTarget;   // 画面の時間とバー
+  casCapOn = true;
+  casState = 1;
+  return false;
+}
+
 // SDカードから読み込んで(MP3ならデコードして)リングバッファに積み続けるタスク
 // step114: 読み込みタスクの今の曲の形(スタックの記録の名前)
 const char* readerDoing() {
@@ -14379,6 +14949,7 @@ void readerTask(void*) {
       int dir = switchDir;
       switchReq = -1;
       switchDir = 1;
+      casWindAbort();                  // step166
       switchTo(req, dir);
       remaining = bmApplySeek();       // step56
       continue;
@@ -14386,14 +14957,15 @@ void readerTask(void*) {
     int sk = seekReq;                  // step24: 10秒戻る/進む
     if (sk != 0) {
       seekReq = 0;
-      if (!noPlayable) remaining = seekBy(sk, remaining);
+      if (!noPlayable && !casActive) remaining = seekBy(sk, remaining);   // step166: 巻き戻し・早送りの間は飛ばない
       continue;
     }
     if (noPlayable) {
       vTaskDelay(pdMS_TO_TICKS(100));
       continue;
     }
-    if (remaining == 0) {
+    if (casWindRun(remaining)) continue;   // step166
+    if (remaining == 0 && !casActive) {
       // step42: MP3 は、デコーダにたまっている最後の 1024 バイト未満もデコードしてから(今までは鳴らずに捨てていた)、
       //   終わりの詰め物(mp3trim が取っておいた分)を捨てる。1回だけ
       if (curIsMp3 && !mp3Drained) {
@@ -14451,7 +15023,7 @@ void readerTask(void*) {
     }
 
     gaplessTried = false;              // step39: 曲の途中を読んでいる
-    xfUpdate();                        // step75: 曲の終わりが近ければ、クロスフェードの準備・取り込み
+    if (!casActive) xfUpdate();        // step75: 曲の終わりが近ければ、クロスフェードの準備・取り込み
     if (curIsFlac) {                   // step63: 1フレームずつデコードして積む
       uint32_t sd0 = tmSd, t0 = micros();
       int n = flacDec.next();
@@ -14504,7 +15076,7 @@ void readerTask(void*) {
     if (curIsMp3) {
       // デコーダに渡す。デコードできたPCMは mp3DataCallback でバッファに積まれる
       size_t off = 0;
-      while (off < got && switchReq < 0 && seekReq == 0 && !decodeError && !readerStop) {
+      while (off < got && switchReq < 0 && seekReq == 0 && !decodeError && !readerStop && (casActive ? casCapOn : casWind == 0)) {   // step166: 切れ端がたまったらやめる
         // step18: デコードの時間 = write の時間 - その中で呼ばれた mp3DataCallback の時間
         uint32_t cb0 = mp3CbUs, t0 = micros();
         size_t n = mp3.write(buf + off, got - off);
@@ -14539,21 +15111,23 @@ int32_t get_data_frames(Frame *frame, int32_t frame_count) {
   btReadFrames = btReadFrames + frame_count;
   size_t need = (size_t)frame_count * sizeof(Frame);
   bool mine = outputMode == OUT_BT;
-  if (mine && muting) muteAck = true;
+  if (mine && muting) { muteAck = true; casClear = true; }   // step167
   if (mine && alTone && !muting) {     // step142: アラーム音(曲のバッファは使わない)
     alToneFill((int16_t*)frame, frame_count);
     return frame_count;
   }
-  if (!mine || muting || paused || noPlayable) {
+  if (mine && casOutOn && !muting) {   // step166: 巻き戻し・早送り
+    casWindFill((int16_t*)frame, frame_count);
+    eqOutput((int16_t*)frame, frame_count);
+    return frame_count;
+  }
+  if (!mine || muting || noPlayable || (paused && !casTail())) {   // step166: 止まりきるまでは出す
+    if (mine && muting && paused) casG.rate = 0;
     memset(frame, 0, need);
     return frame_count;
   }
-  size_t got = xStreamBufferReceive(audioBuf, frame, need, 0);
-  if (got < need) {
-    memset((uint8_t*)frame + got, 0, need - got);
-    underruns = underruns + 1;
-  }
-  advancePlayed(got);
+  size_t got = casFill((int16_t*)frame, frame_count);   // step166(前は xStreamBufferReceive と advancePlayed)
+  if (got < need) memset((uint8_t*)frame + got, 0, need - got);
   eqOutput((int16_t*)frame, got / 4);  // step22: イコライザー(BT のタスク = コア0)
   clickMix((int16_t*)frame, got / 4);  // step80: BPM の画面のクリック音
   return frame_count;
@@ -14579,7 +15153,7 @@ void i2sTask(void*) {
   uint32_t openedAt = millis();
   for (;;) {
     bool mine = outputMode == OUT_WIRED;
-    bool playing = mine && ((!paused && !noPlayable) || alTone);   // step142: アラーム音も
+    bool playing = mine && ((!paused && !noPlayable) || alTone || casOutOn || (casTail() && !noPlayable));   // step142: アラーム音も。step166: 巻き戻し・早送り、止まる途中
     if (playing) lastPlay = millis();
     bool keep = mine && (playing || millis() - lastPlay < DAC_IDLE_MS);
 
@@ -14628,19 +15202,22 @@ void i2sTask(void*) {
     size_t got = 0;
     bool tone = false;
     if (mine && muting) {
+      if (paused) casG.rate = 0;         // step166
+      casClear = true;                   // step167
       muteAck = true;
     } else if (playing && alTone) {      // step142: アラーム音
       alToneFill(buf, I2S_CHUNK / 4);
       got = I2S_CHUNK;
       tone = true;
+    } else if (playing && casOutOn) {    // step166: 巻き戻し・早送り
+      casWindFill(buf, I2S_CHUNK / 4);
+      got = I2S_CHUNK;
     } else if (playing) {
-      got = xStreamBufferReceive(audioBuf, buf, I2S_CHUNK, 0);
-      if (got < I2S_CHUNK) underruns = underruns + 1;
-      advancePlayed(got);
+      got = casFill(buf, I2S_CHUNK / 4);   // step166(前は xStreamBufferReceive と advancePlayed)
     }
     memset((uint8_t*)buf + got, 0, I2S_CHUNK - got);
     if (mine && got > 0 && !tone) eqOutput(buf, got / 4);   // step22: イコライザー(音量を掛ける前に)
-    if (mine && got > 0 && !tone) clickMix(buf, got / 4);   // step80: BPM の画面のクリック音
+    if (mine && got > 0 && !tone && !casOutOn) clickMix(buf, got / 4);   // step80: BPM の画面のクリック音
 
     // 音量: (音量/127)^2 倍。127で元の大きさ
     // step134: さらに有線の上限(wiredCapQ15、−10dBFS = 10362)を掛ける。EQ・クリック音の後、DAC の直前
@@ -15551,7 +16128,7 @@ void pngTest() {
 
 // loop から毎回: アルバムアートを出しているときだけ、曲が変わったら読む
 void updateArt() {
-  if (dispMode != DM_ART || screen != SCR_PLAYER || goomOn || pdKey >= 0) return;
+  if (dispMode != DM_ART || screen != SCR_PLAYER || goomOn || pdKey >= 0 || casViewOn()) return;   // step167
   int idx = curIdx, size = artWantSize();
   uint32_t qv = queueVersion;
   if (idx < 0 || songCounting) return;
@@ -15570,6 +16147,7 @@ void updateArt() {
 // ---- step59: 全画面・曲名と時間のみ ----
 // 絵の画面を出すか。次の曲の絵を探している間は、前の絵を残す
 bool artViewWanted() {
+  if (casViewOn()) return false;       // step167
   if (screen != SCR_PLAYER || goomOn || dispMode != DM_ART || setArtV == ART_V_SMALL) return false;
   int want = artWantSize();
   if (artReady && artSprSize == want) return true;
@@ -15715,6 +16293,82 @@ void artSelfTest() {
   Serial.printf("アートの試験: %d/6 合格\n", pass);
 }
 
+// step167: 窓の中(リール)を 1枚描く。回っていなければ、テープの太さが変わったときだけ
+void casReels(bool isPaused) {
+  const int R0 = 16, R1 = 50, LX = 28, RX = CAS_WW - 28, CY = CAS_WH / 2;
+  if (!casShell || (blLevel == 0 && casShownR[0] >= 0)) return;
+  uint32_t now = millis(), every = casActive ? 80 : 50;
+  if (!isPaused && !casActive && audioBuf) {               // 音を優先: バッファが減ったら枚数を減らす
+    size_t fill = xStreamBufferBytesAvailable(audioBuf);
+    if (fill * 8 < audioBufBytes) every = 1000;
+    else if (fill * 4 < audioBufBytes) every = 250;
+    else if (fill * 2 < audioBufBytes) every = 125;
+  }
+  if (casShownR[0] >= 0 && now - casReelAt < every) return;
+  float dt = min(now - casReelAt, (uint32_t)250) / 1000.0f;
+  casReelAt = now;
+  // テープの速さ(1.0 = ふつうの再生、マイナスは巻き戻し)。音を出していないとき(BT 待ちなど)は回らない
+  float v = 0;
+  if (casActive) v = casQuiet ? 0 : casDir * 8.0f;
+  else if (now - casFillAt <= 200 && !noPlayable) v = casG.rate / (float)cas::ONE * playSpeed / 100.0f;
+  if (isPaused && !casActive && !casTail()) v = 0;
+  float p = totalPcm ? min(1.0f, playedBytes / (float)totalPcm) : 0;
+  int r[2];
+  float span = R1 * R1 - R0 * R0;
+  float rl = sqrtf(R0 * R0 + span * (1 - p)), rr = sqrtf(R0 * R0 + span * p);
+  r[0] = (int)(rl + 0.5f);
+  r[1] = (int)(rr + 0.5f);
+  if (v == 0 && r[0] == casShownR[0] && r[1] == casShownR[1]) return;
+  uint32_t t0 = micros();
+  if (!casSpr) {
+    casSpr = new LGFX_Sprite(&lcd);
+    casSpr->setPsram(true);
+    casSpr->setColorDepth(16);
+    if (!casSpr->createSprite(CAS_WW, CAS_WH)) { delete casSpr; casSpr = nullptr; casShell = false; return; }
+  }
+  casSpr->fillSprite(CAS_WIN);
+  for (int k = 0; k < 2; k++) {
+    const int cx = k ? RX : LX;
+    // 再生では左へ回る(左のリールから右へ巻き取る)。1枚で歯 1つの半分より多くは回さない(逆に見えるため)
+    casAng[k] -= constrain(v * 70.0f / (k ? rr : rl) * dt, -0.45f, 0.45f);
+    if (casAng[k] < 0) casAng[k] += 2 * PI;
+    if (casAng[k] >= 2 * PI) casAng[k] -= 2 * PI;
+    casSpr->fillCircle(cx, CY, r[k], CAS_TAPE2);
+    casSpr->fillCircle(cx, CY, r[k] - 1, CAS_TAPE);
+    for (int q = R0 + 7; q < r[k] - 2; q += 9) casSpr->drawCircle(cx, CY, q, mix565(CAS_TAPE, CAS_TAPE2, 70));
+  }
+  for (int k = 0; k < 2; k++) {        // リールの真ん中は、どちらのテープよりも上
+    const int cx = k ? RX : LX;
+    casSpr->fillSmoothCircle(cx, CY, 14, CAS_HUB);
+    casSpr->fillSmoothCircle(cx, CY, 10, CAS_WIN);
+    for (int j = 0; j < 6; j++) {
+      float a = casAng[k] + j * (float)PI / 3, c = cosf(a), s = sinf(a);
+      casSpr->drawWideLine(cx + c * 11, CY + s * 11, cx + c * 6, CY + s * 6, 1.5f, CAS_HUB);
+    }
+    casShownR[k] = r[k];
+  }
+  casSpr->pushSprite(gx, CAS_WX, casY() + 57);
+  casReelUs += micros() - t0;
+  casReelN++;
+}
+
+// step167: ラベルの長い字を流す(端で止まって、頭に戻る)
+void casScroll(bool isPaused) {
+  if (!casShell || !casLbl || blLevel == 0) return;
+  uint32_t now = millis();
+  if (now - casScAt < vizEvery(100, isPaused)) return;
+  casScAt = now;
+  for (int k = 0; k < 2; k++) {
+    if (casMax[k] == 0 || (int32_t)(now - casHold[k]) < 0) continue;
+    if (casEnd[k]) { casOff[k] = 0; casEnd[k] = false; casHold[k] = now + 1500; }
+    else {
+      casOff[k] += 3;
+      if (casOff[k] >= casMax[k]) { casOff[k] = casMax[k]; casEnd[k] = true; casHold[k] = now + 1200; }
+    }
+    casDrawText(k);
+  }
+}
+
 void updatePlayerScreen() {
   loopDid |= LD_PLAYER;                  // step114
   if (goomOn) { updateGoom(paused); return; }   // step34: 画面いっぱいの絵
@@ -15762,6 +16416,7 @@ void updatePlayerScreen() {
   lastArea = am;
   if (playerDirty) {
     lastArtVer = UINT32_MAX;                   // step58
+    casShell = false;                          // step167
     lastLyKey = INT_MIN;                       // step32
     vizReset();                                // step33
     playerDirty = false;
@@ -15860,6 +16515,7 @@ void updatePlayerScreen() {
     artSpr->pushSprite(&lcd, (240 - artSprSize) / 2, 116 + (lyAreaH() - artSprSize) / 2);
   }
   updateClScroll(isPaused);            // step65: 長い曲名・アーティストを流す
+  if (am == DM_CASS) { casReels(isPaused); casScroll(isPaused); }   // step167
   // step33: スペクトラム・波形(描く時が来たら)
   updateViz(am, isPaused);
   // step24: 一番下の段はファンクションキーにしたので、buf・underrun は 2秒ごとのシリアルだけで見る(drawInfo は呼ばない)
@@ -16127,6 +16783,7 @@ void fwWrite(const char* path, const char* from, bool tool) {
   saveResume();
   saveSettings();
   blogNote(tool ? "Wi-Fi モードへ" : "ソフトの更新");   // step85
+  btLogTick(true);                     // step168
   setLeds(0);
   readerStop = true;
   uint32_t t0 = millis();
@@ -16485,10 +17142,538 @@ void rstRun() {
   ESP.restart();
 }
 
+// ---------------- step166: カセットモード(loop) ----------------
+int8_t   casHeld = 0;                  // 押し続けている向き(離すまで。曲の終わりまで行っても、離すまで次は始めない)
+const Button* casBtn = nullptr;
+uint32_t casCmdUntil = 0;              // シリアルの cas rew / ff の終わる時刻(0 = なし)
+
+void casStart(int dir) {
+  casWind = dir;
+  fkNotice(dir < 0 ? "巻き戻し" : "早送り");
+}
+// loop から毎回。l・r = 左・右の長押しが来た(再生画面・画面いっぱいの絵のときだけ)
+void casTick(bool l, bool r) {
+  if (casHeld != 0) {
+    bool keep = casBtn && casBtn->pressed && screen == SCR_PLAYER && !holdOn && setCas && setCasW;
+    if (!keep) { casHeld = 0; casBtn = nullptr; casWind = 0; }
+  } else if (casCmdUntil) {
+    if ((int32_t)(millis() - casCmdUntil) >= 0) { casCmdUntil = 0; casWind = 0; }
+  } else if ((l || r) && l != r && setCas && setCasW && !noPlayable) {
+    // 十字キー「今まで通り」では上 = 前、下 = 次
+    casBtn = l ? (btnPrev.pressed ? &btnPrev : btnUp.pressed ? &btnUp : nullptr) : (btnNext.pressed ? &btnNext : btnDown.pressed ? &btnDown : nullptr);
+    if (!casBtn) { Serial.println("[シリアル] 長押しは離すのが分からないので、cas rew 秒 / cas ff 秒 を使ってください"); return; }
+    casHeld = l ? -1 : 1;
+    casStart(casHeld);
+  }
+}
+void casCmd(const char* a, const char* b) {
+  if (a && (strcmp(a, "on") == 0 || strcmp(a, "off") == 0)) {
+    setCas = a[1] == 'n';
+    setDirty = true;
+    saveSettings();
+  } else if (a && b && (strcmp(a, "view") == 0 || strcmp(a, "wow") == 0 || strcmp(a, "hiss") == 0)) {   // step167
+    if (a[0] == 'v') setCasV = b[1] == 'n';
+    else (a[0] == 'w' ? setCasF : setCasH) = constrain(atoi(b), 0, 2);
+    setDirty = true;
+    saveSettings();
+  } else if (a && (strcmp(a, "rew") == 0 || strcmp(a, "ff") == 0)) {
+    int s = constrain(b ? atoi(b) : 3, 1, 60);
+    casCmdUntil = (millis() + s * 1000) | 1;
+    casStart(a[0] == 'r' ? -1 : 1);
+    return;
+  }
+  Serial.printf("[シリアル] カセット=%s 始め・止め=%s 巻き戻し・早送り=%s  今の速さ %.2f 最中=%d 位置 %.1f秒  切れ端 %lu(用意 平均 %lums 最大 %lums、くり返し %lu、鳴らす速さ %.2f倍)\n",
+                CAS_NAMES[setCas], CAS_NAMES[setCasG], CAS_NAMES[setCasW], casG.rate / (float)cas::ONE, (int)casActive, playedBytes / (float)BYTES_PER_SEC,
+                (unsigned long)casPieces, (unsigned long)(casPieces ? casCostSum / casPieces : 0), (unsigned long)casCostMax, (unsigned long)casRepeats, casNextStep / 65536.0f);
+  Serial.printf("[シリアル] カセットの画面=%s ゆれ=%s サー音=%s  リール %lu枚 平均 %.1fms 太さ %d/%d\n", CAS_NAMES[setCasV], CASF_NAMES[setCasF], CASH_NAMES[setCasH],
+                (unsigned long)casReelN, casReelN ? casReelUs / 1000.0f / casReelN : 0.0f, casShownR[0], casShownR[1]);
+  casReelUs = casReelN = 0;
+}
+
+// ---------------- step168: BT の記録 ----------------
+// どのタスクからも btLogf で 1行足す(PSRAM の列にためる)。loop の btLogTick がシリアルに出し、設定「BT の記録」がオンなら SD に書く
+const char* const BTLOG_DIR = "/.btlog";
+QueueHandle_t btLogQ = nullptr;
+String   btLogPath;                    // 今のファイル。空 = まだ作っていない
+bool     btLogFail = false;            // ファイルを作れなかった
+uint32_t btLogLines = 0;
+volatile uint32_t btLogLost = 0;       // あふれて捨てた行
+
+void btLogBegin() {
+  static StaticQueue_t qs;
+  const int N = 64;
+  uint8_t* mem = (uint8_t*)heap_caps_malloc(N * sizeof(BtLine), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (mem) btLogQ = xQueueCreateStatic(N, sizeof(BtLine), mem, &qs);
+}
+
+void btLogf(const char* fmt, ...) {
+  if (!btLogQ) return;
+  BtLine l;
+  l.ms = millis();
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(l.s, sizeof(l.s), fmt, ap);
+  va_end(ap);
+  int n = strlen(l.s);                 // 長すぎて切れたとき、字の途中なら頭まで戻す
+  if (n == (int)sizeof(l.s) - 1) {
+    while (n > 0 && ((uint8_t)l.s[n - 1] & 0xC0) == 0x80) n--;
+    if (n > 0 && ((uint8_t)l.s[n - 1] & 0x80)) n--;
+    l.s[n] = 0;
+  }
+  if (xQueueSend(btLogQ, &l, 0) != pdTRUE) btLogLost = btLogLost + 1;
+}
+
+bool btLogOpenNew() {
+  if (btLogFail) return false;
+  if (!SD.exists(BTLOG_DIR) && !SD.mkdir(BTLOG_DIR)) {
+    btLogFail = true;
+    Serial.println("BT の記録: フォルダ /.btlog を作れません");
+    return false;
+  }
+  int maxN = 0;
+  File d = SD.open(BTLOG_DIR);
+  if (d) {
+    for (String nm = d.getNextFileName(); nm.length(); nm = d.getNextFileName()) {
+      int n = 0;
+      if (sscanf(nm.c_str() + nm.lastIndexOf('/') + 1, "bt_%d.txt", &n) == 1 && n > maxN) maxN = n;
+    }
+    d.close();
+  }
+  char p[40];
+  snprintf(p, sizeof(p), "%s/bt_%04d.txt", BTLOG_DIR, maxN + 1);
+  File f = SD.open(p, FILE_WRITE);
+  if (!f) {
+    btLogFail = true;
+    Serial.printf("BT の記録: %s を作れません\n", p);
+    return false;
+  }
+  f.printf("\xEF\xBB\xBF" "BT の記録 %s 番号の決め方=%s\n", SW_VERSION, BTIO_NAMES[setBtIo]);
+  f.close();
+  btLogPath = p;
+  btLogLines = 0;
+  Serial.printf("BT の記録: %s に書きます\n", p);
+  return true;
+}
+
+// loop から毎回。たまっていれば 1秒ごとにまとめて書く。force は電源を切る前など
+void btLogTick(bool force) {
+  static uint32_t last = 0;
+  if (!btLogQ || uxQueueMessagesWaiting(btLogQ) == 0) return;
+  if (!force && millis() - last < 1000) return;
+  last = millis();
+  File f;
+  if (setBtL && (btLogPath.length() || btLogOpenNew())) {
+    f = SD.open(btLogPath, FILE_APPEND);
+    if (!f && !force) return;          // 開けるファイルの数が足りないなど: 次に書く
+  }
+  BtLine l;
+  time_t t0 = time(nullptr);
+  uint32_t m0 = millis();
+  for (int i = 0; i < 64 && xQueueReceive(btLogQ, &l, 0) == pdTRUE; i++) {
+    Serial.printf("[BT] +%lu.%03lus %s\n", (unsigned long)(l.ms / 1000), (unsigned long)(l.ms % 1000), l.s);
+    if (!f) continue;
+    if (rtcValid) {
+      time_t t = t0 - (m0 - l.ms) / 1000;
+      struct tm tm;
+      gmtime_r(&t, &tm);
+      f.printf("%04d/%02d/%02d %02d:%02d:%02d ", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    }
+    f.printf("+%lu.%03lu %s\n", (unsigned long)(l.ms / 1000), (unsigned long)(l.ms % 1000), l.s);
+    btLogLines++;
+  }
+  if (f) f.close();
+}
+
+// ---------------- step168: 番号の入力・確認(ペアリング) ----------------
+// BT のタスク(btPairGap)が prAsk で頼み、loop(prTick・prDraw・prKey)が画面を出して答える
+const uint32_t PR_LIMIT_MS = 30000;    // 相手が待つのは 約30秒
+const uint32_t PR_CONN_MS  = 15000;    // 番号が合ってから、音の接続を待つ時間
+uint8_t           prAddr[ESP_BD_ADDR_LEN];   // prAddr〜prSeq は btMux を取ってからさわる
+int               prWant = PR_NONE;
+uint32_t          prNum  = 0;          // 相手の番号。PR_PIN では 1 = 16けたが要る
+volatile uint32_t prSeq  = 0;          // 頼むたびに増える
+volatile int      prRes  = -1;         // 番号の結果(esp_bt_status_t)。-1 = まだ
+volatile int      btAuthBad = -1;      // 番号の画面を出さずに失敗したとき
+// 以下は loop だけが使う
+bool     prOpen = false, prSim = false;
+int      prView = PR_NONE;
+uint8_t  prTo[ESP_BD_ADDR_LEN];
+uint32_t prShown = 0, prAt = 0;
+char     prIn[17];                     // 入れている番号
+int      prLen = 6, prCur = 0, prPick = 0;
+bool     prTyping = false;             // 暗証番号を自分で入れている
+String   prName, prWhy;
+
+const char* btStatText(int s) {
+  switch (s) {
+    case 0:     return "できた";
+    case 9: case 0x105: return "番号がちがいます";
+    case 11: case 0x10D: case 0x10E: case 0x10F: return "相手に断られました";
+    case 0x106: return "相手が忘れています";
+    case 0x104: case 0x108: case 0x110: case 0x122: return "返事がありません";
+    case 0x113: case 0x114: case 0x115: return "相手が切りました";
+    case 0x116: return "本体が切りました";
+    case 0x118: return "相手が登録待ちでない";
+    default:    return "つながりません";
+  }
+}
+
+// 分類(Class of Device)。見つけていない機器は 0
+uint32_t btCodOf(const uint8_t* addr) {
+  uint32_t c = 0;
+  portENTER_CRITICAL(&btMux);
+  for (int i = 0; i < btScanCount; i++) if (sameAddr(btScan[i].addr, addr)) c = btScanCod[i];
+  if (c == 0 && sameAddr(btDiscAddr, addr)) c = btDiscCod;
+  portEXIT_CRITICAL(&btMux);
+  return c;
+}
+
+// オーディオの小さな分類(1 ヘッドセット、2 ハンズフリー、5 スピーカー、6 ヘッドホン、8 カーオーディオ …)。ほかは 0
+int btAvMinor(uint32_t cod) {
+  if (cod == 0 || esp_bt_gap_get_cod_major_dev(cod) != ESP_BT_COD_MAJOR_DEV_AV) return 0;
+  return (cod >> 2) & 0x3F;
+}
+
+void prAsk(int kind, const uint8_t* addr, uint32_t num) {
+  portENTER_CRITICAL(&btMux);
+  memcpy(prAddr, addr, ESP_BD_ADDR_LEN);
+  prWant = kind;
+  prNum = num;
+  prRes = -1;
+  prBusy = true;
+  prSeq = prSeq + 1;
+  portEXIT_CRITICAL(&btMux);
+}
+
+// GAP の知らせ(BT のタスク)。ここで答えた・答えるものは true(ライブラリに渡さない)
+bool btPairGap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t* param) {
+  switch (event) {
+    case ESP_BT_GAP_KEY_NOTIF_EVT:
+      btLogf("番号: 相手に入れてもらう %06lu " BTA_F, (unsigned long)param->key_notif.passkey, BTA(param->key_notif.bda));
+      prAsk(PR_SHOW, param->key_notif.bda, param->key_notif.passkey);
+      return true;
+    case ESP_BT_GAP_KEY_REQ_EVT:
+      btLogf("番号: 本体に入れる " BTA_F, BTA(param->key_req.bda));
+      prAsk(PR_TYPE, param->key_req.bda, 0);
+      return true;
+    case ESP_BT_GAP_CFM_REQ_EVT: {
+      uint32_t cod = btCodOf(param->cfm_req.bda);
+      bool ask = btAvMinor(cod) == 8 && setBtIo != 2;       // カーオーディオだけ聞く。ほかは今まで通り自動
+      btLogf("番号: 同じか確かめる %06lu %s 分類=0x%06lX " BTA_F, (unsigned long)param->cfm_req.num_val, ask ? "聞く" : "自動で はい",
+             (unsigned long)cod, BTA(param->cfm_req.bda));
+      if (ask) prAsk(PR_CFM, param->cfm_req.bda, param->cfm_req.num_val);
+      return ask;
+    }
+    case ESP_BT_GAP_PIN_REQ_EVT: {
+      uint32_t cod = btCodOf(param->pin_req.bda);
+      int m = btAvMinor(cod);
+      bool ask = param->pin_req.min_16_digit || m == 0 || m == 2 || m == 8;   // イヤホン・スピーカーと分かれば今まで通り 1234
+      btLogf("番号: 暗証番号%s %s 分類=0x%06lX " BTA_F, param->pin_req.min_16_digit ? "(16けた)" : "", ask ? "聞く" : "自動で 1234",
+             (unsigned long)cod, BTA(param->pin_req.bda));
+      if (ask) prAsk(PR_PIN, param->pin_req.bda, param->pin_req.min_16_digit ? 1 : 0);
+      return ask;
+    }
+    case ESP_BT_GAP_AUTH_CMPL_EVT: {
+      int st = param->auth_cmpl.stat;
+      char nm[48];
+      strlcpy(nm, (const char*)param->auth_cmpl.device_name, sizeof(nm));
+      btLogf("ペアリングの結果 0x%X %s " BTA_F "「%s」", st, btStatText(st), BTA(param->auth_cmpl.bda), nm);
+      portENTER_CRITICAL(&btMux);
+      if (st == 0 && nm[0] && sameAddr(btPeer.addr, param->auth_cmpl.bda) && !btPeer.name[0]) copyBtName(btPeer.name, nm);
+      if (prBusy && sameAddr(prAddr, param->auth_cmpl.bda)) prRes = st;
+      else if (st != 0) btAuthBad = st;
+      portEXIT_CRITICAL(&btMux);
+      return false;
+    }
+    case ESP_BT_GAP_ACL_CONN_CMPL_STAT_EVT:
+      btLogf("電波でつながった 0x%X " BTA_F, (int)param->acl_conn_cmpl_stat.stat, BTA(param->acl_conn_cmpl_stat.bda));
+      return false;
+    case ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT: {
+      int st = param->acl_disconn_cmpl_stat.reason;
+      btLogf("電波が切れた 0x%X %s " BTA_F, st, btStatText(st), BTA(param->acl_disconn_cmpl_stat.bda));
+      portENTER_CRITICAL(&btMux);
+      if (prBusy && prRes < 0 && sameAddr(prAddr, param->acl_disconn_cmpl_stat.bda)) prRes = st ? st : 0x113;
+      portEXIT_CRITICAL(&btMux);
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+// 番号の画面を描く(gx へ)。all でなければ、変わる所(残りの秒・入れている番号)だけ
+void prDraw(bool all) {
+  static uint32_t lastS = 0;
+  uint32_t lim = prView == PR_WAIT ? PR_CONN_MS : PR_LIMIT_MS, past = millis() - prAt;
+  uint32_t left = past >= lim ? 0 : (lim - past + 999) / 1000;
+  if (!all && left == lastS) return;
+  lastS = left;
+  gx->setTextDatum(middle_center);
+  if (all) {
+    gx->fillScreen(COL_BG);
+    gx->setFont(&fonts::lgfxJapanGothic_16);
+    gx->setTextColor(COL_LINK, COL_BG);
+    gx->drawString(prSim ? "BT のペアリング(試し)" : "BT のペアリング", 120, 16);
+    gx->setTextColor(COL_TEXT, COL_BG);
+    lcd.setFont(&fonts::lgfxJapanGothic_16);
+    gx->drawString(fitEllipsis(prName, 228), 120, 40);
+    const char *a = "", *b = "", *c = "", *d = "";
+    switch (prView) {
+      case PR_SHOW: a = "この番号を、車(相手)に"; b = "入れてください"; c = "入れ終わるまで待ちます"; d = "戻る: やめる"; break;
+      case PR_CFM:  a = "車(相手)の番号と"; b = "同じですか？"; c = "決定: 同じ"; d = "戻る: ちがう"; break;
+      case PR_TYPE: a = "車(相手)に出た番号を"; b = "入れてください"; c = "左右: けた  上下: 数字"; d = "決定: 送る  戻る: やめる"; break;
+      case PR_PIN:
+        a = "車(相手)の暗証番号は？";
+        if (prTyping) { c = "F1: けたを減らす F3: 増やす"; d = "決定: 送る  戻る: もどる"; }
+        else { c = "上下で選ぶ"; d = "決定: 送る  戻る: やめる"; }
+        break;
+      case PR_WAIT: a = "番号を送りました"; b = "つないでいます…"; break;
+      case PR_FAIL: a = "つながりませんでした"; c = "もう一度: BT機器 で選び直す"; d = "ボタンを押すと閉じます"; break;
+    }
+    gx->drawString(a, 120, 66);
+    gx->drawString(b, 120, 86);
+    gx->setTextColor(COL_LABEL, COL_BG);
+    gx->drawString(c, 120, 176);
+    gx->drawString(d, 120, 196);
+    if (prView == PR_FAIL) {
+      gx->setTextColor(COL_ERR, COL_BG);
+      gx->drawString(prWhy, 120, 126);
+    } else if (prView == PR_PIN && !prTyping) {
+      const char* const P[3] = { "0000", "1234", "自分で入れる" };
+      for (int i = 0; i < 3; i++) {
+        uint16_t bg = i == prPick ? COL_SEL : COL_BG;
+        gx->fillRect(40, 92 + i * 24, 160, 22, bg);
+        gx->setTextColor(onBg(COL_TEXT, bg));
+        gx->drawString(P[i], 120, 103 + i * 24);
+      }
+    } else if (prView != PR_WAIT) {
+      bool big = prLen <= 6, edit = prView == PR_TYPE || prView == PR_PIN;
+      int w = big ? 36 : 14, x0 = 120 - prLen * w / 2;
+      for (int i = 0; i < prLen; i++) {
+        uint16_t bg = edit && i == prCur ? COL_SEL : COL_BG;
+        gx->fillRect(x0 + i * w, 102, w, 60, bg);
+        if (big) gx->setFont(&fonts::Font7); else gx->setFont(&fonts::Font4);
+        gx->setTextColor(onBg(COL_TEXT, bg));
+        char s[2] = { prIn[i], 0 };
+        gx->drawString(s, x0 + i * w + w / 2, 132);
+      }
+    }
+  }
+  gx->setFont(&fonts::lgfxJapanGothic_16);
+  gx->fillRect(0, 214, 240, 20, COL_BG);
+  if (prView != PR_FAIL) {
+    gx->setTextColor(left <= 10 ? COL_WARN : COL_LABEL, COL_BG);
+    gx->drawString("あと " + String(left) + " 秒", 120, 224);
+  }
+}
+
+void prClose(const char* msg) {
+  if (!prOpen) return;
+  prOpen = prSim = false;
+  prBusy = false;
+  prView = PR_NONE;
+  lastInputAt = millis();
+  lcd.fillScreen(COL_BG);
+  if (screen == SCR_PLAYER) { drawStaticParts(); playerDirty = true; }
+  else drawListAll();
+  if (msg) fkNotice(msg);
+}
+
+void prFail(const char* why) {
+  prView = PR_FAIL;
+  prWhy = why;
+  prAt = millis();
+  prBusy = false;                      // ほかの機器を探すのを戻す
+  Serial.printf("BT: つながりませんでした(%s)\n", why);
+  prDraw(true);
+}
+
+// 番号を答える。ok = false は断る
+void prReply(bool ok) {
+  uint8_t a[ESP_BD_ADDR_LEN];
+  memcpy(a, prTo, ESP_BD_ADDR_LEN);
+  const char* pin = prView == PR_PIN && !prTyping ? (prPick == 0 ? "0000" : "1234") : prIn;
+  btLogf("番号: 答えた 種類=%d %s", prView, ok ? (prView == PR_CFM ? "同じ" : pin) : "やめる");
+  esp_err_t e = ESP_OK;
+  if (!prSim) {
+    if (prView == PR_TYPE) e = esp_bt_gap_ssp_passkey_reply(a, ok, ok ? (uint32_t)atol(prIn) : 0);
+    else if (prView == PR_CFM) e = esp_bt_gap_ssp_confirm_reply(a, ok);
+    else if (prView == PR_PIN) {
+      esp_bt_pin_code_t code = { 0 };
+      int n = ok ? min((int)strlen(pin), 16) : 0;
+      memcpy(code, pin, n);
+      e = esp_bt_gap_pin_reply(a, ok, n, code);
+    } else a2dp_source.command(BT_CMD_DISCONNECT);   // 番号を見せているだけのとき、やめる
+  }
+  if (e != ESP_OK) btLogf("番号: 答えられない 0x%X", (int)e);
+  if (!ok) { prClose("ペアリングをやめました"); return; }
+  prView = PR_WAIT;
+  prAt = millis();
+  prDraw(true);
+}
+
+// k: 1 上、2 下、3 左、4 右、5 決定、6 戻る、7 F1、8 F3
+void prKey(int k) {
+  if (prView == PR_FAIL) { prClose(nullptr); return; }
+  if (prView == PR_WAIT || millis() - prAt < 400) return;   // 出た瞬間の押しまちがいは捨てる
+  if (prView == PR_PIN && !prTyping) {
+    if (k == 1 || k == 2) { prPick = (prPick + (k == 1 ? 2 : 1)) % 3; prDraw(true); }
+    else if (k == 5 && prPick == 2) { prTyping = true; prCur = 0; prDraw(true); }
+    else if (k == 5) prReply(true);
+    else if (k == 6) prReply(false);
+    return;
+  }
+  bool edit = prView == PR_TYPE || prView == PR_PIN;
+  if (k == 5) { if (prView != PR_SHOW) prReply(true); return; }
+  if (k == 6) {
+    if (prView == PR_PIN) { prTyping = false; prDraw(true); }
+    else prReply(false);
+    return;
+  }
+  if (!edit) return;
+  if (k == 1) prIn[prCur] = prIn[prCur] == '9' ? '0' : prIn[prCur] + 1;
+  else if (k == 2) prIn[prCur] = prIn[prCur] == '0' ? '9' : prIn[prCur] - 1;
+  else if (k == 3) prCur = (prCur + prLen - 1) % prLen;
+  else if (k == 4) prCur = (prCur + 1) % prLen;
+  else if (prView == PR_PIN && k == 7 && prLen > 1) { prIn[--prLen] = 0; prCur = min(prCur, prLen - 1); }
+  else if (prView == PR_PIN && k == 8 && prLen < 16) { prIn[prLen++] = '0'; prIn[prLen] = 0; }
+  else return;
+  prDraw(true);
+}
+
+// loop から毎回(アラームが鳴っている間は待つ)
+void prTick() {
+  static int ioNow = -1;
+  if (ioNow != setBtIo) {              // 番号の決め方を BT に伝える
+    ioNow = setBtIo;
+    esp_bt_io_cap_t io = setBtIo == 1 ? ESP_BT_IO_CAP_IN : setBtIo == 2 ? ESP_BT_IO_CAP_NONE : ESP_BT_IO_CAP_IO;
+    esp_err_t e = esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &io, sizeof(uint8_t));
+    btLogf("番号の決め方 %s(%d)", BTIO_NAMES[setBtIo], (int)e);
+  }
+  if (alRing) return;
+  if (prSeq != prShown) {
+    portENTER_CRITICAL(&btMux);
+    prShown = prSeq;
+    prView = prWant;
+    uint32_t num = prNum;
+    memcpy(prTo, prAddr, ESP_BD_ADDR_LEN);
+    BtDev d;
+    memset(&d, 0, sizeof(d));
+    memcpy(d.addr, prTo, ESP_BD_ADDR_LEN);
+    int s = btSavedIndex(prTo);
+    if (sameAddr(btPeer.addr, prTo)) d = btPeer;
+    else if (s >= 0) d = btSaved[s];
+    else for (int i = 0; i < btScanCount; i++) if (sameAddr(btScan[i].addr, prTo)) d = btScan[i];
+    portEXIT_CRITICAL(&btMux);
+    prName = btLabel(d);
+    prAt = millis();
+    prCur = prPick = 0;
+    prTyping = prView == PR_PIN && num == 1;
+    prLen = prView == PR_PIN ? (num == 1 ? 16 : 4) : 6;
+    if (prView == PR_SHOW || prView == PR_CFM) snprintf(prIn, sizeof(prIn), "%06lu", (unsigned long)(num % 1000000));
+    else { memset(prIn, '0', prLen); prIn[prLen] = 0; }
+    if (goomOn) goomClose(false);
+    fkMsgShown = false;
+    pdKey = -1;
+    prOpen = true;
+    blForceOff = false;
+    lastInputAt = millis();
+    updateBacklight();
+    prDraw(true);
+  }
+  int bad = btAuthBad;
+  if (bad >= 0) {                      // 番号の画面なしで失敗(続けて出さない)
+    static uint32_t saidAt = 0;
+    btAuthBad = -1;
+    if (!prOpen && (saidAt == 0 || millis() - saidAt > 30000)) { saidAt = millis(); fkNotice(btStatText(bad)); }
+  }
+  if (!prOpen) return;
+  if (prView != PR_FAIL) lastInputAt = millis();   // 出ている間は画面を消さない
+  int res = prRes;
+  if (res >= 0) {
+    prRes = -1;
+    if (prView == PR_FAIL) {}
+    else if (res != 0) { prFail(btStatText(res)); return; }
+    else { prView = PR_WAIT; prAt = millis(); prDraw(true); }
+  }
+  uint32_t past = millis() - prAt;
+  if (prView == PR_WAIT && !prSim && a2dp_source.is_connected()) prClose("つながりました");
+  else if (prView == PR_WAIT && past >= PR_CONN_MS) prFail("音の接続ができません");
+  else if (prView == PR_FAIL && past >= 10000) prClose(nullptr);
+  else if (prView != PR_WAIT && prView != PR_FAIL && past >= PR_LIMIT_MS) prFail("時間切れです");
+}
+
+// シリアル btpair: 相手なしで番号の画面を試す(答えは BT に送らない)
+void prCmd(const char* a) {
+  const uint8_t z[ESP_BD_ADDR_LEN] = { 0 };
+  int k = !a ? 0 : strcmp(a, "show") == 0 ? PR_SHOW : strcmp(a, "type") == 0 ? PR_TYPE : strcmp(a, "cfm") == 0 ? PR_CFM
+          : strcmp(a, "pin") == 0 || strcmp(a, "pin16") == 0 ? PR_PIN : 0;
+  if (k && !prOpen) { prSim = true; prAsk(k, z, k == PR_PIN ? (a[3] ? 1 : 0) : 42195); Serial.printf("[シリアル] 番号の画面を出します(%s)\n", a); return; }
+  if (a && prOpen && prSim) {
+    if (strcmp(a, "ok") == 0) { prRes = 0; return; }
+    if (strcmp(a, "ng") == 0) { prRes = 0x105; return; }
+    if (strcmp(a, "close") == 0) { prClose("つながりました"); return; }
+  }
+  if (a && prOpen && strcmp(a, "shot") == 0) {
+    LGFX_Sprite s(&lcd);
+    s.setPsram(true);
+    s.setColorDepth(16);
+    if (!s.createSprite(240, LCD_H)) { Serial.println("[写し] メモリが足りません"); return; }
+    gx = &s;
+    prDraw(true);
+    gx = &lcd;
+    shotDump(&s);
+    s.deleteSprite();
+    return;
+  }
+  Serial.printf("[シリアル] btpair show|type|cfm|pin|pin16、出ている間は ok|ng|shot|close(今 種類=%d 入れた番号=%s%s)\n", prView, prOpen ? prIn : "-", prSim ? " 試し" : "");
+}
+
+// step168: スプライトの中身をシリアルへ(casShot・btpair shot)
+void shotDump(LGFX_Sprite* s) {
+  Serial.printf("[写し] %d %d\n", 240, LCD_H);
+  for (int y = 0; y < LCD_H; y++) {
+    String o;
+    for (int x = 0; x < 240;) {
+      int n = 1;
+      uint16_t c = s->readPixel(x, y);
+      while (x + n < 240 && s->readPixel(x + n, y) == c) n++;
+      char b[16];
+      snprintf(b, sizeof(b), "%x:%x ", n, c);
+      o += b;
+      x += n;
+    }
+    Serial.println(o);
+  }
+  Serial.println("[写し] 終わり");
+}
+
+// step167: カセットの画面の写しをシリアルへ(試験用。形は rxShot と同じ「個数:色」)
+void casShot() {
+  if (!casViewOn() || screen != SCR_PLAYER || goomOn || pdKey >= 0) { Serial.println("[写し] カセットの画面を出してから"); return; }
+  LGFX_Sprite s(&lcd);
+  s.setPsram(true);
+  s.setColorDepth(16);
+  if (!s.createSprite(240, LCD_H)) { Serial.println("[写し] メモリが足りません"); return; }
+  s.fillSprite(COL_BG);
+  gx = &s;
+  casShell = false;
+  casDrawLabel(String(casText[0]), String(casText[1]), true);
+  casReelAt = millis() - 50;
+  casReels(paused);
+  drawTimeSmall(playedBytes / BYTES_PER_SEC, totalPcm / BYTES_PER_SEC);
+  drawFkBar();
+  gx = &lcd;
+  shotDump(&s);
+  s.deleteSprite();
+  drawStaticParts();
+  playerDirty = true;
+}
+
 // ---------------- step36: シリアルからの操作 ----------------
 void serialHelp() {
   Serial.println("[シリアル] コマンド: prev / next / up / down / menu / back / play / vol+ / vol- / f1 / f2 / f3(後ろに long で長押し)、"
-                 "action 番号(F キーの操作。22 = 視覚化、25 = お気に入り)、fav [list]、hist [recent|most](聞いた曲)/ histtest、speed 150 / pitch 6 / eq 1 / out wired|bt / seekend 秒、tags(今の曲のタグ)/ tagtest(タグ読みの試験)、catbuild [all|stop](目録を作る)/ cat [番号](目録を見る)/ cattest(目録の試験)/ lib(アーティストの一覧)/ libplay album|artist|track 番号、hold(ロック)/ vol(音量と上限)/ vlim wired|bt 番号(音量の上限)、bigmake 個数(/BigTest に試験の WAV を作る)/ bigtest [/フォルダ] [play](一覧を読む試験)/ bigdel(試験の WAV を消す)、fw(プログラムの場所と update.bin)/ fw update(SD の update.bin で更新して再起動)、wifi(Wi-Fi モードに入る。SD の wifitool.bin を使う)、tabcheck(係数の表の確かめ)、amp(アンプの様子)/ ampvol N(アンプの音量 0〜63)/ wcap N(有線の上限 dBFS)/ usb(USB・電池・充電中)、rtc(時計)/ rtc set 2026-12-18t21:30:05 / rtc pmu、help");
+                 "action 番号(F キーの操作。22 = 視覚化、25 = お気に入り、26 = カセット)、cas [on|off] / cas rew|ff 秒 / cas view on|off / cas wow|hiss 0|1|2 / casshot(カセット)、btpair(番号の画面の試し)/ btlog(BT の記録)、fav [list]、hist [recent|most](聞いた曲)/ histtest、speed 150 / pitch 6 / eq 1 / out wired|bt / seekend 秒、tags(今の曲のタグ)/ tagtest(タグ読みの試験)、catbuild [all|stop](目録を作る)/ cat [番号](目録を見る)/ cattest(目録の試験)/ lib(アーティストの一覧)/ libplay album|artist|track 番号、hold(ロック)/ vol(音量と上限)/ vlim wired|bt 番号(音量の上限)、bigmake 個数(/BigTest に試験の WAV を作る)/ bigtest [/フォルダ] [play](一覧を読む試験)/ bigdel(試験の WAV を消す)、fw(プログラムの場所と update.bin)/ fw update(SD の update.bin で更新して再起動)、wifi(Wi-Fi モードに入る。SD の wifitool.bin を使う)、tabcheck(係数の表の確かめ)、amp(アンプの様子)/ ampvol N(アンプの音量 0〜63)/ wcap N(有線の上限 dBFS)/ usb(USB・電池・充電中)、rtc(時計)/ rtc set 2026-12-18t21:30:05 / rtc pmu、help");
 }
 
 // 1行のコマンドを実行する
@@ -16508,6 +17693,26 @@ void serialCommand(char* line) {
   loopDid |= LD_CMD;
   if (strcmp(w[0], "help") == 0) { serialHelp(); return; }
   if (strcmp(w[0], "stack") == 0) { stackReport(); return; }   // step114
+  if (strcmp(w[0], "casshot") == 0) { casShot(); return; }   // step167
+  if (strcmp(w[0], "btpair") == 0) { prCmd(n > 1 ? w[1] : nullptr); return; }   // step168
+  if (strcmp(w[0], "btlog") == 0) {                              // step168: btlog [0|1|show](オフ・オン(保存もする)・終わりの 2KB を出す)
+    if (n >= 2 && (w[1][0] == '0' || w[1][0] == '1') && !w[1][1]) { setBtL = w[1][0] - '0'; setDirty = true; saveSettings(); }
+    else if (n >= 2 && strcmp(w[1], "show") == 0) {
+      btLogTick(true);
+      File f = btLogPath.length() ? SD.open(btLogPath) : File();
+      if (!f) { Serial.println("[シリアル] BT の記録のファイルは まだありません"); return; }
+      size_t sz = f.size();
+      Serial.printf("[シリアル] %s %u バイト\n", btLogPath.c_str(), (unsigned)sz);
+      if (sz > 2048) { f.seek(sz - 2048); f.readStringUntil('\n'); }
+      while (f.available()) { Serial.print("  | "); Serial.println(f.readStringUntil('\n')); }
+      f.close();
+      return;
+    }
+    Serial.printf("[シリアル] BT の記録: %s %s %lu行 たまっている %d 捨てた %lu 流れを戻すのにかかった %lums\n", CAS_NAMES[setBtL], btLogPath.length() ? btLogPath.c_str() : "(まだ無い)",
+                  (unsigned long)btLogLines, btLogQ ? (int)uxQueueMessagesWaiting(btLogQ) : -1, (unsigned long)btLogLost, (unsigned long)a2dp_source.resumeMs);
+    return;
+  }
+  if (strcmp(w[0], "cas") == 0) { casCmd(n > 1 ? w[1] : nullptr, n > 2 ? w[2] : nullptr); return; }   // step166
   if (strcmp(w[0], "ratetest") == 0) { rateTestStart(false); return; }   // step115
   if (strcmp(w[0], "rateload") == 0) { rateTestStart(true); return; }   // step115
   if (strcmp(w[0], "lcdh") == 0) {                               // step136: lcdh 240|320(液晶の高さを覚えて再起動)
@@ -19134,7 +20339,7 @@ const char* const RX_SHUF[3] = { "―", "オフ", "オン" };
 bool rxRepeatOne() { return rxRepSent == 2; }
 bool rxCant(int a) {                   // 受信機ではできない操作(曲はスマホにあり、音は有線だけなので)
   return a == FA_OUTPUT || a == FA_ADDPL || a == FA_SPEED || a == FA_OPEN_FOLDER || a == FA_OPEN_M3U || a == FA_OPEN_QUEUE ||
-         a == FA_CHART || a == FA_BPM || a == FA_FAV;   // step158
+         a == FA_CHART || a == FA_BPM || a == FA_FAV || a == FA_CASS;   // step158、step166
 }
 int rxViewShown() { return rxView == RV_GOOM ? rxViewBack : rxView; }   // 「表示」の値。絵の間は、閉じたら出るもの(音楽と同じ)
 uint32_t rxPdSig() {
@@ -19990,6 +21195,8 @@ void setup() {
   a2dp_source.set_volume_control(&btVolume);
   a2dp_source.setLocalVolume(volume);  // set_volume() はライブラリ用に無効にしてあるので、こちらを使う
   // step13: どの機器につなぐかは btFoundCallback で決める(覚えている機器、まだ無ければ BT_DEVICE_NAME)
+  btLogBegin();                        // step168
+  btLogf("起動 %s", SW_VERSION);
   loadBtDevices();
   a2dp_source.set_ssid_callback(btFoundCallback);
   a2dp_source.set_local_name(BT_LOCAL_NAME);   // step23: 情報の画面に出す名前と同じにしておく(今までと同じ名前)
@@ -20103,7 +21310,7 @@ void loop() {
   }
   if (evPower == EV_LONG) alAskOff("電源ボタン");   // step141: アラームがオンなら聞く
   // step48: ロック中は電源ボタン以外を捨てる。画面がついていれば「ロック中」と出す(消えていれば、つけもしない)
-  if (holdOn && (evPrev || evNext || evMenu || evBack || evPlay || evVolUp || evVolDown || evUp || evDown || anyF)) {
+  if (holdOn && !prOpen && (evPrev || evNext || evMenu || evBack || evPlay || evVolUp || evVolDown || evUp || evDown || anyF)) {
     if (blLevel != 0) holdNotice();
     ledHoldFlash();                    // step140
     evPrev = evNext = evMenu = evBack = evPlay = evVolUp = evVolDown = evUp = evDown = EV_NONE;
@@ -20121,7 +21328,7 @@ void loop() {
       for (int k = 0; k < 3; k++) evF[k] = EV_NONE;
     }
   }
-  if (evPower == EV_SHORT) holdToggle();   // step48: 電源ボタンの短押しでロックをかける・外す(画面が消えていても)
+  if (evPower == EV_SHORT && !prOpen) holdToggle();   // step48: 電源ボタンの短押しでロックをかける・外す(画面が消えていても)
   // step37: 覚えている機器へつなぎに行ったら、シリアルに出す
   {
     static uint32_t shownPage = 0;
@@ -20138,6 +21345,7 @@ void loop() {
       Serial.printf("BT: 覚えている機器へつなぎに行きます: %s(%lu回目)\n", ok ? btLabel(d).c_str() : "?", (unsigned long)pc);
     }
   }
+  prTick();                            // step168: BT の番号の画面
   // step36: シリアルから押したボタン。画面が消えていても、そのまま操作にする(画面もつける)
   serialPoll();
   {
@@ -20146,11 +21354,11 @@ void loop() {
     for (int i = 0; i < SB_COUNT; i++) {
       if (serialBtn[i] == 0) continue;
       if (alRing) { serialBtn[i] = 0; alStop(i == 3); continue; }   // step141(3 = back)
-      if (!holdOn) *evs[i] = serialBtn[i] == 2 ? EV_LONG : EV_SHORT;   // step48: ロック中は本体のボタンと同じく効かない
+      if (!holdOn || prOpen) *evs[i] = serialBtn[i] == 2 ? EV_LONG : EV_SHORT;   // step48: ロック中は本体のボタンと同じく効かない
       serialBtn[i] = 0;
       any = true;
     }
-    if (any && holdOn) {
+    if (any && holdOn && !prOpen) {
       Serial.println("[シリアル] ロック中なので効きません(hold で外す)");
       if (blLevel != 0) holdNotice();
       ledHoldFlash();                  // step140
@@ -20159,6 +21367,12 @@ void loop() {
       blForceOff = false;
       updateBacklight();
     }
+  }
+  if (prOpen) {                        // step168: 番号の画面が出ている間は、全部そちらで使う
+    int k = evUp ? 1 : evDown ? 2 : evPrev ? 3 : evNext ? 4 : evMenu == EV_SHORT ? 5 : evBack == EV_SHORT ? 6 : evF[0] ? 7 : evF[2] ? 8 : 0;
+    evPrev = evNext = evMenu = evBack = evPlay = evVolUp = evVolDown = evUp = evDown = EV_NONE;
+    for (int j = 0; j < 3; j++) evF[j] = EV_NONE;
+    if (k) prKey(k);
   }
   // step24: ファンクションキー。プルダウンが開いている間は、前/次/決定/戻るはプルダウンが使う
   for (int k = 0; k < 3; k++) {
@@ -20222,6 +21436,7 @@ void loop() {
   bpmToolLoop();                       // step80: BPM の画面(出た・曲が変わった・叩いた)
   // step80: 叩く行の決定は割り込みが取ったので、ここでは使わない。step138: 入れ替えなら GPIO32 は「戻る」の役目
   if (tapArmed) { if (setBswp) evBack = EV_NONE; else evMenu = EV_NONE; }
+  casTick(screen == SCR_PLAYER && evPrev == EV_LONG, screen == SCR_PLAYER && evNext == EV_LONG);   // step166
   if (screen == SCR_PLAYER && goomOn) {  // step34: 画面いっぱいの絵。前/次は曲、決定はゆがめ方、戻るで閉じる
     if (evPrev == EV_SHORT) goPrev();
     if (evNext == EV_SHORT) goNext();
@@ -20331,7 +21546,7 @@ void loop() {
   updateBattery();
   bootMark("電池(電池の記録のファイルを作る)");
   updateBacklight();
-  chgNotice();                         // step139
+  if (!prOpen) chgNotice();            // step139。step168: 番号の画面の間は後で
   updateAutoOff();
   lsStartIfNeeded();                   // step102: まとめて測るタスクは、測れる時だけ作る
   updateSleep();                       // step26
@@ -20353,6 +21568,7 @@ void loop() {
   // ---- 表示 ----
   // step24: プルダウンが開いている間は、下の画面を描かない(閉じたときに全部描き直す)
   if (alRing) alDraw(false);           // step141
+  else if (prOpen) prDraw(false);      // step168
   else if (pdKey < 0) {
     if (screen == SCR_PLAYER) updatePlayerScreen();
     else { animTick(); updateListScreen(); }   // step128: 一覧の動きを 1枚進める
@@ -20375,6 +21591,7 @@ void loop() {
   updateFkNotice();
   btStreamUpdate();                    // step92: 一時停止中などは BT の音の流れを止める
   btRestUpdate();                      // step146: 有線のときは探すのを休む
+  btLogTick(false);                    // step168
   // step25: プルダウンが開いている間、出ている値が変わったら描き直す(出力の切り替えが終わったときなど)
   {
     static uint32_t lastSig = 0;

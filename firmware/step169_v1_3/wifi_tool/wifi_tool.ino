@@ -33,7 +33,7 @@
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 
-const char* TOOL_VERSION = "wifi_tool_v1.2";
+const char* TOOL_VERSION = "wifi_tool_v1.3";
 bool swapMB = false;                             // step138: 戻る・メニューの入れ替え(NVS "settings" "bswp")
 const char* HOME_NAME    = "esp32-player";      // 家の Wi-Fi では http://esp32-player.local
 const char* WEB_USER     = "player";            // 家の Wi-Fi でページを開くときの名前(パスワードは本体の Wi-Fi と同じ)
@@ -755,10 +755,19 @@ const SetKey SET_KEYS[] = {
   { "als", 0, 3 },   // step142: 鳴らすもの(ALS_NAMES)
   { "alk", 0, 3 },   // step142: アラーム音(ALK_NAMES)
   { "btw", 1, 2 },   // step146: 有線のとき BT(BTW_NAMES: 今まで通り・探さない)
+  { "jack", 2, 3 },  // step166 で直した: step149 の有線イヤホン(JACK_NAMES)がこの表に無く、ページから読み書きできなかった
+  { "cas", 0, 2 },   // step166: カセットモード(オフ・オン)
+  { "casg", 1, 2 },  // step166: 始め・止めの音
+  { "casw", 1, 2 },  // step166: 巻き戻し・早送り
+  { "casv", 1, 2 },  // step167: カセットの画面
+  { "casf", 1, 3 },  // step167: ゆれ
+  { "cash", 1, 3 },  // step167: サー音
+  { "btio", 0, 3 },  // step168: BT の番号の決め方(自動・入力する・聞かない)
+  { "btlg", 0, 2 },  // step168: BT の記録
 };
 const int SET_KEY_COUNT = sizeof(SET_KEYS) / sizeof(SET_KEYS[0]);
-const int FK_SLOTS = 6, FG_COUNT = 3, PD_SLOTS = 8, FA_COUNT = 26;   // step80: 「BPM を決める」(24)、step158: 「お気に入り」(25)
-const int FK_CHOICES = FG_COUNT + FA_COUNT;         // 0 = なし、1〜3 = プルダウン、4〜28 = 1つの操作
+const int FK_SLOTS = 6, FG_COUNT = 3, PD_SLOTS = 8, FA_COUNT = 27;   // step80: 「BPM を決める」(24)、step158: 「お気に入り」(25)
+const int FK_CHOICES = FG_COUNT + FA_COUNT;         // 0 = なし、1〜3 = プルダウン、4〜29 = 1つの操作
 const uint8_t FK_DEF[FK_SLOTS] = { 1, 4, 2, 13, 3, 20 };
 const uint8_t PD_DEF[FG_COUNT][PD_SLOTS] = {
   { 1, 2, 3, 4, 5, 6, 18, 21 },
