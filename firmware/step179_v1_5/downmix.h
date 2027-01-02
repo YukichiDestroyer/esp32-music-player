@@ -8,7 +8,8 @@
 namespace dm {
 
 const int MAX_CH = 8;
-struct Mix { int ch; int32_t l[MAX_CH], r[MAX_CH]; };   // 割合(32768 = 1)
+const uint8_t B_FRONT = 0, B_MID = 1, B_REAR = 2;       // step177: サラウンドで、どのスピーカーの音とするか
+struct Mix { int ch; int32_t l[MAX_CH], r[MAX_CH]; uint8_t bus[MAX_CH]; };   // 割合(32768 = 1)
 
 // WAV の並びの印が無いとき・FLAC のときの並び(ビットは WAV の dwChannelMask と同じ)
 inline uint32_t defMask(int ch) {
@@ -29,6 +30,7 @@ inline void init(Mix& m, int ch, uint32_t mask) {
   for (int b = 0; b < 18 && c < ch; b++) {
     if (!(mask >> b & 1)) continue;
     l[c] = L[b]; r[c] = R[b];
+    m.bus[c] = (0x2004 >> b & 1) ? B_MID : (0x50C3 >> b & 1) ? B_FRONT : B_REAR;   // 真ん中・前中 / 左右・左寄・右寄・前左・前右 / ほかは後ろ・横
     sl += l[c]; sr += r[c];
     c++;
   }

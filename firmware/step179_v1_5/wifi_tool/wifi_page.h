@@ -255,7 +255,7 @@ canvas{display:block;width:100%}
 
 <h2>ファイルから更新</h2>
 <div class="box">
-  <div class="sub">音楽のプログラムをビルドしてできる「〜.ino.bin」を選ぶ(.merged.bin・.bootloader.bin・.partitions.bin ではない方。例: esp32-music-player-v1.4.ino.bin。wifi_tool.ino.bin・wifitool.bin ではない)。送り終わると本体が再起動して、新しい音楽のプログラムで起きる。</div>
+  <div class="sub">音楽のプログラムをビルドしてできる「〜.ino.bin」を選ぶ(.merged.bin・.bootloader.bin・.partitions.bin ではない方。例: esp32-music-player-v1.5.ino.bin。wifi_tool.ino.bin・wifitool.bin ではない)。送り終わると本体が再起動して、新しい音楽のプログラムで起きる。</div>
   <div class="bar"><label class="btn">.bin を選んで更新<input type="file" id="fw" accept=".bin" hidden></label></div>
   <div id="fwmsg"></div>
   <progress id="fwprog" max="100" value="0" hidden></progress>
@@ -621,6 +621,7 @@ var SND=[
  ['spd','速さ',[[75,'x0.75'],[90,'x0.9'],[100,'x1.0'],[110,'x1.1'],[125,'x1.25'],[150,'x1.5']]],
  ['pit','高さ',[-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6].map(function(v){return [v,v>0?'+'+v:v==0?'0(そのまま)':''+v]})],
  ['eqp','イコライザー',['フラット','低音強め','高音強め','ボーカル','ドンシャリ','小音量用','カスタム']],
+ ['sur','サラウンド',['オフ','弱い','強い']],                            // step177
  ['rg','音量をそろえる',['オフ','曲ごと','アルバムごと']],
  ['xf','クロスフェード',['オフ','2秒','4秒','6秒']],             // step77
  ['xfa','重ねない曲',['同じフォルダ','同じアルバム','なし']],
@@ -647,7 +648,7 @@ var FA=['なし','シャッフル','リピート','BT/有線','','','プレイ�
 var FG=['再生','エフェクト','開く'];
 var FKN=['F1 短く押す','F1 長く押す','F2 短く押す','F2 長く押す','F3 短く押す','F3 長く押す'];
 var SDEF={bl:3,sty:0,col:0,dim:2,off:2,auto:2,sks:1,skl:1,vlw:0,vlb:0,dsp:1,artv:0,batv:0,rg:1,xf:0,xfa:0,vzb:0,xfb:0,xfq:0,dimu:0,offu:0,blog:0,vzf:1,gmf:0,gms:1,anim:1,topc:0,keym:0,bswp:0,ledm:0,ledb:1,ledg:2,ledr:3,alm:0,alh:7,alt:0,alv:3,als:0,alk:0,btw:1,shuf:0,rep:0,spd:100,pit:0,eqp:0,eqc:[0,0,0,0,0],
- fk:[1,4,2,13,3,20],pd:[1,2,3,4,5,6,18,21,7,8,9,10,15,24,25,27,11,12,13,14,16,17,22,23],jack:2,cas:0,casg:1,casw:1,casv:1,casf:1,cash:1,rec:0,recv:1,recg:1,recw:1,recf:1,recp:1,btio:0,btlg:0};
+ fk:[1,4,2,13,3,20],pd:[1,2,3,4,5,6,18,21,7,8,9,10,15,24,25,27,11,12,13,14,16,17,22,23],jack:2,cas:0,casg:1,casw:1,casv:1,casf:1,cash:1,rec:0,recv:1,recg:1,recw:1,recf:1,recp:1,sur:0,btio:0,btlg:0};
 var SV=null;
 function sec(s){return s>=60&&s%60==0?(s/60)+'分':s+'秒'}
 function faName(a){var s=(a==4||a==5)?SKS[SV.sks]:(a==19||a==20)?SKL[SV.skl]:0;if(s)return sec(s)+((a==4||a==19)?'戻る':'進む');return FA[a]}

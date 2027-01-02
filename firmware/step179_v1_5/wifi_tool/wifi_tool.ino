@@ -33,7 +33,7 @@
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 
-const char* TOOL_VERSION = "wifi_tool_v1.4";
+const char* TOOL_VERSION = "wifi_tool_v1.5";
 bool swapMB = false;                             // step138: 戻る・メニューの入れ替え(NVS "settings" "bswp")
 const char* HOME_NAME    = "esp32-player";      // 家の Wi-Fi では http://esp32-player.local
 const char* WEB_USER     = "player";            // 家の Wi-Fi でページを開くときの名前(パスワードは本体の Wi-Fi と同じ)
@@ -768,6 +768,7 @@ const SetKey SET_KEYS[] = {
   { "recw", 1, 2 },  // step172: 手で回す
   { "recf", 1, 3 },  // step172: ゆれ
   { "recp", 1, 3 },  // step172: プチプチ音
+  { "sur", 0, 3 },   // step177: サラウンド(オフ・弱い・強い)
   { "btio", 0, 3 },  // step168: BT の番号の決め方(自動・入力する・聞かない)
   { "btlg", 0, 2 },  // step168: BT の記録
 };

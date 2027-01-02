@@ -58,10 +58,11 @@ static void* relocate(void* p, size_t n, bool toInternal, uint32_t keep) {
   return q;
 }
 
-void* move(void* dec, bool toInternal, uint32_t keep) {
+static void* moveMask(void* dec, uint32_t mask, bool toInternal, uint32_t keep) {
   MP3DecInfo* d = (MP3DecInfo*)dec;
   if (!d) return dec;
   for (int i = 0; i < PARTS; i++) {
+    if (!(mask >> i & 1)) continue;    // step178
     if (i == 3) {
       d = (MP3DecInfo*)relocate(d, sizeof(MP3DecInfo), toInternal, keep);   // 中のポインタも一緒に写る
     } else {
@@ -70,6 +71,21 @@ void* move(void* dec, bool toInternal, uint32_t keep) {
     }
   }
   return d;
+}
+
+void* move(void* dec, bool toInternal, uint32_t keep) { return moveMask(dec, 0xFFFFFFFFu, toInternal, keep); }
+
+// step178
+void* moveBack(void* dec, uint32_t mask, uint32_t keep) { return moveMask(dec, mask, true, keep); }
+uint32_t internalMask(void* dec) {
+  MP3DecInfo* d = (MP3DecInfo*)dec;
+  if (!d) return 0;
+  uint32_t m = 0;
+  for (int i = 0; i < PARTS; i++) {
+    void* p = (i == 3) ? (void*)d : *partSlot(d, i);
+    if (p && esp_ptr_internal(p)) m |= 1u << i;
+  }
+  return m;
 }
 
 uint32_t internalBytes(void* dec) {

@@ -22,4 +22,8 @@ void* move(void* dec, bool toInternal, uint32_t keep);
 uint32_t internalBytes(void* dec);
 uint32_t totalBytes();
 
+// step178: 内蔵 RAM にある塊の印(ビット i = i 番目)と、印のある塊だけを内蔵 RAM へ戻すもの(keep は move と同じ)
+uint32_t internalMask(void* dec);
+void* moveBack(void* dec, uint32_t mask, uint32_t keep);
+
 }
